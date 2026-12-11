@@ -1,7 +1,6 @@
 (function () {
   'use strict';
 
-  const extension = globalThis.browser ?? globalThis.chrome;
   const sessionPrefix = 'watch-session:';
   const sessionKey = sessionPrefix + crypto.randomUUID();
   const session = { courses: {} };
@@ -11,10 +10,6 @@
   const watchedVideos = new Map();
   const pendingRanges = new Map();
   const requests = new Map();
-  const requestCacheLimit = 128;
-  const requestCacheLifetime = 5 * 60 * 1000;
-  const playerSelector =
-    ':is(#bilibili-player, #bofqi, .bpx-player-video-wrap, .bpx-player-video-area) :is(video, bwp-video)';
   const playerEvents = [
     'playing',
     'timeupdate',
@@ -33,16 +28,15 @@
   let route;
   let playbackKey;
   let player;
-  let nextPlayerScan = 0;
   let playerSource;
   let previousMedia;
   let sample;
+  let progressGesture;
   let collection;
   let collectionStatus = '';
   let originalSeconds = 0;
   let latestPosition;
   let timers = {};
-  let storageConnected = false;
   let timerReady = false;
   let timerPending = false;
   let timerError = false;
@@ -106,32 +100,24 @@
     const url = new URL(path, 'https://api.bilibili.com');
     url.search = new URLSearchParams(params).toString();
     const key = url.href;
-    const cached = requests.get(key);
-    if (cached && cached.expiresAt > performance.now()) {
-      requests.delete(key);
-      requests.set(key, cached);
-      return cached.request;
-    }
-    requests.delete(key);
+    if (requests.has(key)) return requests.get(key);
 
-    const entry = { expiresAt: Infinity };
-    entry.request = fetch(key, {
+    const request = fetch(key, {
       credentials: 'include',
       signal: AbortSignal.timeout(10000),
     }).then(async (response) => {
       if (!response.ok) throw new Error('无法读取 B 站视频信息');
       const body = await response.json();
       if (body?.code !== 0) throw new Error('B 站视频信息暂不可用');
-      entry.expiresAt = performance.now() + requestCacheLifetime;
       return body.data ?? body.result;
-    }).catch((error) => {
-      if (requests.get(key) === entry) requests.delete(key);
-      throw error;
     });
 
-    requests.set(key, entry);
-    if (requests.size > requestCacheLimit) requests.delete(requests.keys().next().value);
-    return entry.request;
+    const cached = request.catch((error) => {
+      requests.delete(key);
+      throw error;
+    });
+    requests.set(key, cached);
+    return cached;
   }
 
   function getVideo(video, embedded) {
@@ -285,8 +271,8 @@
       previousMedia = { player, source: playerSource };
     }
     playbackKey = key;
-    nextPlayerScan = 0;
     sample = null;
+    progressGesture = null;
   }
 
   function readPageContext() {
@@ -334,10 +320,6 @@
 
     if (current) {
       if (!panel) panel = createPanel();
-      if (!storageConnected) {
-        storageConnected = true;
-        void connectStorage();
-      }
       if (current.seasonId || current.pgc) collectionStatus = '正在读取合集…';
       void loadCollection(current, context?.video);
     }
@@ -424,6 +406,63 @@
     dirty = true;
   }
 
+  function onProgressPointerDown(event) {
+    const target = event.target;
+    if (
+      event.button !== 0 ||
+      !(target instanceof Element) ||
+      !target.closest('.bpx-player-progress-wrap, .squirtle-progress-wrap')
+    )
+      return;
+
+    syncRoute();
+    syncPlayer();
+    const activePlayer = getCurrentPlayer();
+    if (!activePlayer || !Number.isFinite(activePlayer.currentTime)) return;
+
+    samplePlayback();
+    progressGesture = {
+      pointerId: event.pointerId,
+      player: activePlayer,
+      source: playerSource,
+      key: playbackKey,
+      start: activePlayer.currentTime,
+      end: null,
+      released: false,
+    };
+  }
+
+  function commitProgressSeek(gesture) {
+    if (progressGesture !== gesture || gesture.player.seeking) return;
+    progressGesture = null;
+
+    if (
+      getCurrentPlayer() !== gesture.player ||
+      (player.currentSrc || player.src || '') !== gesture.source ||
+      gesture.key !== playbackKey ||
+      !Number.isFinite(gesture.end) ||
+      gesture.end <= gesture.start
+    )
+      return;
+
+    recordPlayback(playbackKey, gesture.start, gesture.end);
+    void saveSession();
+    render();
+  }
+
+  function onProgressPointerUp(event) {
+    const gesture = progressGesture;
+    if (gesture?.pointerId !== event.pointerId) return;
+
+    gesture.released = true;
+    // 进度条可能在鼠标松开后才发起跳转，等播放器完成定位再计入。
+    setTimeout(() => commitProgressSeek(gesture), 350);
+  }
+
+  function onProgressPointerCancel(event) {
+    if (progressGesture?.pointerId === event.pointerId) progressGesture = null;
+  }
+
   function samplePlayback(ending = false) {
     if (!playbackKey || !player) return;
 
@@ -431,6 +470,7 @@
     if (playerSource !== source) {
       playerSource = source;
       sample = null;
+      progressGesture = null;
     }
 
     if (previousMedia?.player === player && previousMedia.source === source) return;
@@ -451,7 +491,7 @@
     const original = position - last.position;
     const elapsed = (now - last.now) / 1000;
 
-    // 时间轴前进量与播放速度不符时，视为跳转，避免把中间的内容记作已看。
+    // 播放采样只记录自然推进的区间，进度条跳转在定位完成后处理。
     if (original <= 0 || elapsed <= 0 || original > elapsed * last.rate + 0.2) return;
 
     recordPlayback(playbackKey, last.position, position);
@@ -467,6 +507,7 @@
       case 'loadedmetadata':
         previousMedia = null;
         sample = null;
+        progressGesture = null;
         break;
       case 'seeking':
         sample = null;
@@ -483,6 +524,10 @@
     if (event.type === 'timeupdate' || event.type === 'seeked' || event.type === 'ended') {
       recordPosition(event.type === 'seeked');
     }
+    if (event.type === 'seeked' && progressGesture) {
+      progressGesture.end = player.currentTime;
+      if (progressGesture.released) commitProgressSeek(progressGesture);
+    }
     if (event.type === 'pause' || event.type === 'ended') {
       void saveSession();
       render();
@@ -490,20 +535,14 @@
   }
 
   function syncPlayer() {
-    if (!playbackKey && !player) return;
-
-    const now = performance.now();
-    if (playbackKey && player?.isConnected && now < nextPlayerScan) return;
-
-    let next;
-    if (playbackKey) {
-      for (const candidate of document.querySelectorAll(playerSelector)) {
-        if (!Number.isFinite(candidate.currentTime) || typeof candidate.paused !== 'boolean') continue;
-        next = candidate;
-        break;
-      }
-    }
-    nextPlayerScan = now + 1000;
+    const candidates = playbackKey
+      ? document.querySelectorAll(
+          ':is(#bilibili-player, #bofqi, .bpx-player-video-wrap, .bpx-player-video-area) :is(video, bwp-video)',
+        )
+      : [];
+    const next = [...candidates].find(
+      (node) => Number.isFinite(node.currentTime) && typeof node.paused === 'boolean',
+    );
     if (next === player) return;
 
     for (const event of playerEvents) {
@@ -513,6 +552,7 @@
     player = next;
     playerSource = player?.currentSrc || player?.src || '';
     sample = null;
+    progressGesture = null;
     samplePlayback();
   }
 
@@ -560,33 +600,24 @@
   async function connectStorage() {
     // 先监听变更，避免初始快照覆盖其他标签页刚保存的进度。
     let changedDuringLoad = new Set();
-    extension.storage.onChanged.addListener((changes, area) => {
-      if (area !== 'local') return;
-
-      let timerChanged = false;
+    chrome.storage.local.onChanged.addListener((changes) => {
       let coverageChanged = false;
-      for (const [key, { oldValue, newValue }] of Object.entries(changes)) {
+      for (const [key, { newValue }] of Object.entries(changes)) {
         if (key === timersKey) {
           changedDuringLoad?.add(key);
           timers = newValue ?? {};
-          timerChanged = true;
         } else if (isOtherSession(key)) {
           changedDuringLoad?.add(key);
           updateSavedSession(key, newValue);
-          if (collection) {
-            const course = collection.key;
-            coverageChanged ||= Boolean(
-              oldValue?.courses?.[course] ?? newValue?.courses?.[course] ?? oldValue?.videos ?? newValue?.videos,
-            );
-          }
+          coverageChanged = true;
         }
       }
       if (coverageChanged) rebuildWatchCoverage();
-      if (timerChanged || coverageChanged) render();
+      render();
     });
 
     try {
-      const records = await extension.storage.local.get(null);
+      const records = await chrome.storage.local.get(null);
       if (!changedDuringLoad.has(timersKey)) timers = records[timersKey] ?? {};
       timerReady = true;
       for (const [key, saved] of Object.entries(records)) {
@@ -607,7 +638,7 @@
     saving = true;
     dirty = false;
     try {
-      await extension.storage.local.set({ [sessionKey]: session });
+      await chrome.storage.local.set({ [sessionKey]: session });
       writeError = false;
     } catch {
       dirty = true;
@@ -640,7 +671,7 @@
     renderTimer();
 
     try {
-      const result = await extension.runtime.sendMessage({
+      const result = await chrome.runtime.sendMessage({
         type: 'set-course-timer',
         course: collection.key,
         running: getCourseTimer().startedAt === null,
@@ -698,7 +729,6 @@
           border-radius: 999px; overflow: hidden; background: #383838; }
         progress::-webkit-progress-bar { background: #383838; }
         progress::-webkit-progress-value { background: #fff; border-radius: inherit; }
-        progress::-moz-progress-bar { background: #fff; border-radius: inherit; }
         .percent { min-width: 5ch; text-align: right; }
       </style>
       <div class="widget">
@@ -775,12 +805,9 @@
     const running = getCourseTimer().startedAt !== null;
     const duration = formatDuration(actual);
 
-    const disabled = !timerReady || timerPending || !collection;
-    if (panel.button.disabled !== disabled) panel.button.disabled = disabled;
-    if (panel.button.dataset.running !== String(running)) {
-      panel.button.dataset.running = String(running);
-      panel.button.setAttribute('aria-label', running ? '暂停计时' : '开始计时');
-    }
+    panel.button.dataset.running = String(running);
+    panel.button.disabled = !timerReady || timerPending || !collection;
+    panel.button.setAttribute('aria-label', running ? '暂停计时' : '开始计时');
     if (panel.collapsedTime.textContent !== duration) {
       panel.collapsedTime.textContent = duration;
       panel.actual.textContent = duration;
@@ -849,6 +876,10 @@
     renderProgress(unitTime);
   }
 
+  void connectStorage();
+  document.addEventListener('pointerdown', onProgressPointerDown, true);
+  document.addEventListener('pointerup', onProgressPointerUp, true);
+  document.addEventListener('pointercancel', onProgressPointerCancel, true);
   addEventListener('pagehide', () => {
     samplePlayback();
     void saveSession();
@@ -865,9 +896,7 @@
   setInterval(() => {
     syncRoute();
     syncPlayer();
-    if (route && !document.hidden && (panel.details.open || getCourseTimer().startedAt !== null)) {
-      render();
-    }
+    render();
   }, 250);
   setInterval(() => {
     void saveSession();
