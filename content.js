@@ -1,6 +1,7 @@
 (function () {
   'use strict';
 
+  const extension = globalThis.browser ?? globalThis.chrome;
   const sessionPrefix = 'watch-session:';
   const sessionKey = sessionPrefix + crypto.randomUUID();
   const session = { courses: {} };
@@ -10,6 +11,10 @@
   const watchedVideos = new Map();
   const pendingRanges = new Map();
   const requests = new Map();
+  const requestCacheLimit = 128;
+  const requestCacheLifetime = 5 * 60 * 1000;
+  const playerSelector =
+    ':is(#bilibili-player, #bofqi, .bpx-player-video-wrap, .bpx-player-video-area) :is(video, bwp-video)';
   const playerEvents = [
     'playing',
     'timeupdate',
@@ -28,6 +33,7 @@
   let route;
   let playbackKey;
   let player;
+  let nextPlayerScan = 0;
   let playerSource;
   let previousMedia;
   let sample;
@@ -36,6 +42,7 @@
   let originalSeconds = 0;
   let latestPosition;
   let timers = {};
+  let storageConnected = false;
   let timerReady = false;
   let timerPending = false;
   let timerError = false;
@@ -99,24 +106,32 @@
     const url = new URL(path, 'https://api.bilibili.com');
     url.search = new URLSearchParams(params).toString();
     const key = url.href;
-    if (requests.has(key)) return requests.get(key);
+    const cached = requests.get(key);
+    if (cached && cached.expiresAt > performance.now()) {
+      requests.delete(key);
+      requests.set(key, cached);
+      return cached.request;
+    }
+    requests.delete(key);
 
-    const request = fetch(key, {
+    const entry = { expiresAt: Infinity };
+    entry.request = fetch(key, {
       credentials: 'include',
       signal: AbortSignal.timeout(10000),
     }).then(async (response) => {
       if (!response.ok) throw new Error('无法读取 B 站视频信息');
       const body = await response.json();
       if (body?.code !== 0) throw new Error('B 站视频信息暂不可用');
+      entry.expiresAt = performance.now() + requestCacheLifetime;
       return body.data ?? body.result;
-    });
-
-    const cached = request.catch((error) => {
-      requests.delete(key);
+    }).catch((error) => {
+      if (requests.get(key) === entry) requests.delete(key);
       throw error;
     });
-    requests.set(key, cached);
-    return cached;
+
+    requests.set(key, entry);
+    if (requests.size > requestCacheLimit) requests.delete(requests.keys().next().value);
+    return entry.request;
   }
 
   function getVideo(video, embedded) {
@@ -270,6 +285,7 @@
       previousMedia = { player, source: playerSource };
     }
     playbackKey = key;
+    nextPlayerScan = 0;
     sample = null;
   }
 
@@ -318,6 +334,10 @@
 
     if (current) {
       if (!panel) panel = createPanel();
+      if (!storageConnected) {
+        storageConnected = true;
+        void connectStorage();
+      }
       if (current.seasonId || current.pgc) collectionStatus = '正在读取合集…';
       void loadCollection(current, context?.video);
     }
@@ -470,14 +490,20 @@
   }
 
   function syncPlayer() {
-    const candidates = playbackKey
-      ? document.querySelectorAll(
-          ':is(#bilibili-player, #bofqi, .bpx-player-video-wrap, .bpx-player-video-area) :is(video, bwp-video)',
-        )
-      : [];
-    const next = [...candidates].find(
-      (node) => Number.isFinite(node.currentTime) && typeof node.paused === 'boolean',
-    );
+    if (!playbackKey && !player) return;
+
+    const now = performance.now();
+    if (playbackKey && player?.isConnected && now < nextPlayerScan) return;
+
+    let next;
+    if (playbackKey) {
+      for (const candidate of document.querySelectorAll(playerSelector)) {
+        if (!Number.isFinite(candidate.currentTime) || typeof candidate.paused !== 'boolean') continue;
+        next = candidate;
+        break;
+      }
+    }
+    nextPlayerScan = now + 1000;
     if (next === player) return;
 
     for (const event of playerEvents) {
@@ -534,24 +560,33 @@
   async function connectStorage() {
     // 先监听变更，避免初始快照覆盖其他标签页刚保存的进度。
     let changedDuringLoad = new Set();
-    chrome.storage.local.onChanged.addListener((changes) => {
+    extension.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local') return;
+
+      let timerChanged = false;
       let coverageChanged = false;
-      for (const [key, { newValue }] of Object.entries(changes)) {
+      for (const [key, { oldValue, newValue }] of Object.entries(changes)) {
         if (key === timersKey) {
           changedDuringLoad?.add(key);
           timers = newValue ?? {};
+          timerChanged = true;
         } else if (isOtherSession(key)) {
           changedDuringLoad?.add(key);
           updateSavedSession(key, newValue);
-          coverageChanged = true;
+          if (collection) {
+            const course = collection.key;
+            coverageChanged ||= Boolean(
+              oldValue?.courses?.[course] ?? newValue?.courses?.[course] ?? oldValue?.videos ?? newValue?.videos,
+            );
+          }
         }
       }
       if (coverageChanged) rebuildWatchCoverage();
-      render();
+      if (timerChanged || coverageChanged) render();
     });
 
     try {
-      const records = await chrome.storage.local.get(null);
+      const records = await extension.storage.local.get(null);
       if (!changedDuringLoad.has(timersKey)) timers = records[timersKey] ?? {};
       timerReady = true;
       for (const [key, saved] of Object.entries(records)) {
@@ -572,7 +607,7 @@
     saving = true;
     dirty = false;
     try {
-      await chrome.storage.local.set({ [sessionKey]: session });
+      await extension.storage.local.set({ [sessionKey]: session });
       writeError = false;
     } catch {
       dirty = true;
@@ -605,7 +640,7 @@
     renderTimer();
 
     try {
-      const result = await chrome.runtime.sendMessage({
+      const result = await extension.runtime.sendMessage({
         type: 'set-course-timer',
         course: collection.key,
         running: getCourseTimer().startedAt === null,
@@ -663,6 +698,7 @@
           border-radius: 999px; overflow: hidden; background: #383838; }
         progress::-webkit-progress-bar { background: #383838; }
         progress::-webkit-progress-value { background: #fff; border-radius: inherit; }
+        progress::-moz-progress-bar { background: #fff; border-radius: inherit; }
         .percent { min-width: 5ch; text-align: right; }
       </style>
       <div class="widget">
@@ -739,9 +775,12 @@
     const running = getCourseTimer().startedAt !== null;
     const duration = formatDuration(actual);
 
-    panel.button.dataset.running = String(running);
-    panel.button.disabled = !timerReady || timerPending || !collection;
-    panel.button.setAttribute('aria-label', running ? '暂停计时' : '开始计时');
+    const disabled = !timerReady || timerPending || !collection;
+    if (panel.button.disabled !== disabled) panel.button.disabled = disabled;
+    if (panel.button.dataset.running !== String(running)) {
+      panel.button.dataset.running = String(running);
+      panel.button.setAttribute('aria-label', running ? '暂停计时' : '开始计时');
+    }
     if (panel.collapsedTime.textContent !== duration) {
       panel.collapsedTime.textContent = duration;
       panel.actual.textContent = duration;
@@ -810,7 +849,6 @@
     renderProgress(unitTime);
   }
 
-  void connectStorage();
   addEventListener('pagehide', () => {
     samplePlayback();
     void saveSession();
@@ -827,7 +865,9 @@
   setInterval(() => {
     syncRoute();
     syncPlayer();
-    render();
+    if (route && !document.hidden && (panel.details.open || getCourseTimer().startedAt !== null)) {
+      render();
+    }
   }, 250);
   setInterval(() => {
     void saveSession();

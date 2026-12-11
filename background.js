@@ -1,3 +1,4 @@
+const extension = globalThis.browser ?? globalThis.chrome;
 const timersKey = 'course-timers';
 let pendingUpdate = Promise.resolve();
 
@@ -9,7 +10,7 @@ function pauseTimer(timer, now) {
 }
 
 async function setTimerRunning(course, running) {
-  const { [timersKey]: timers = {} } = await chrome.storage.local.get(timersKey);
+  const { [timersKey]: timers = {} } = await extension.storage.local.get(timersKey);
   const current = timers[course] ?? { elapsedMs: 0, startedAt: null };
   if (running === (current.startedAt !== null)) return;
 
@@ -23,10 +24,10 @@ async function setTimerRunning(course, running) {
     timers[course] = pauseTimer(current, now);
   }
 
-  await chrome.storage.local.set({ [timersKey]: timers });
+  await extension.storage.local.set({ [timersKey]: timers });
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+extension.runtime.onMessage.addListener((message, _sender, reply) => {
   if (
     message?.type !== 'set-course-timer' ||
     typeof message.course !== 'string' ||
@@ -43,3 +44,5 @@ chrome.runtime.onMessage.addListener((message, _sender, reply) => {
     );
   return true;
 });
+
+if (typeof importScripts === 'function') importScripts('activity.js');

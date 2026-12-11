@@ -1,0 +1,103 @@
+--- a/focus-tracker
++++ b/focus-tracker
+@@ -53,6 +53,7 @@ if str(DATA_DIR) not in sys.path:
+     sys.path.insert(0, str(DATA_DIR))
+ import focus_intel
+ import focus_kaoyan
++import focus_tracker_browser
+ SOUND = "/usr/share/sounds/freedesktop/stereo/complete.oga"
+ ALARM = "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga"
+
+@@ -682,6 +683,8 @@ class Timers:
+                     self.p["interrupts"] += 1
+                 msgs.append(f"番茄（{PHASE_NAMES[p['phase']]}）暂停在 {fmt_clock(p['remaining'])}")
+         else:
++            if p.get("phase") in self.lens:
++                self._set_phase(p["phase"])
+             self.p["done"], self.p["task"] = p.get("done", 0), p.get("task", "")
+         if sw.get("started"):
+             self.s.update(running=False, base=float(sw.get("base", 0)), started=sw["started"] + gap,
+@@ -2143,6 +2146,7 @@ API_DOC = {
+         "/api/state": "番茄钟、秒表、倒计时状态，当前前台应用，今日番茄数",
+         "/api/report?day=0|-1|YYYY-MM-DD&titles=1": "某天按应用/分类的使用时长",
+         "/api/pages?day=0&min_seconds=5": "某天每个页面（应用+窗口标题）的停留时长明细",
++        "/api/browser-pages?day=0|from=epoch&to=epoch|timer_id=123": "前台浏览器标签页的停留时长",
+         "/api/week?end=YYYY-MM-DD&days=7": "按天汇总",
+         "/api/sessions?day=...|from=epoch&to=epoch&limit=2000": "原始应用使用记录",
+         "/api/timers?day=...": "番茄/休息/秒表记录",
+@@ -2152,6 +2156,7 @@ API_DOC = {
+         "/api/kaoyan?day=0": "考研冲刺驾驶舱（四科配额、A/B方案、净学习纯度、每日计划、下一推荐）",
+     },
+     "POST": {
++        "/api/browser-activity": "浏览器扩展上报前台网页时段（Loopback，专用采集请求头）",
+         "/api/pomodoro/{start|pause|toggle|skip|reset}": "请求体可选 {\"task\": \"880第2章\", \"minutes\": 25}",
+         "/api/kaoyan/plan": "切换计划模式 {\"mode\": \"A\"|\"B\"}",
+         "/api/kaoyan/start-recommended": "一键开始今日最缺科目第一轮推荐番茄",
+@@ -2194,6 +2199,8 @@ def api_dispatch(app, method, path, q, body):
+             ms = max(0, int(q.get("min_seconds", 5)))
+             lim = max(1, min(500, int(q.get("limit", 120))))
+             return 200, pages_json(conf, parse_day(q.get("day")), min_seconds=ms, limit=lim)
++        if path == "/api/browser-pages":
++            return focus_tracker_browser.summarize(db, _range_from_query, q)
+         if path == "/api/week":
+             end = parse_day(q["end"]) if "end" in q else None
+             return 200, week_json(conf, end, max(1, min(62, int(q.get("days", 7)))))
+@@ -2345,20 +2352,27 @@ class ApiHandler(BaseHTTPRequestHandler):
+         q = {k: v[-1] for k, v in parse_qs(u.query).items()}
+         if u.path == "/api/health":
+             return self._send(200, {"ok": True, "version": VERSION})
+-        if not self._authorized():
++        collecting = method == "POST" and u.path == "/api/browser-activity"
++        authorized = focus_tracker_browser.collector_request(self.headers) if collecting else self._authorized()
++        if not authorized:
+             return self._send(401, {"error": "unauthorized"})
+         body = {}
+         if method == "POST":
+-            n = int(self.headers.get("Content-Length") or 0)
+-            if n:
+-                try:
++            try:
++                n = int(self.headers.get("Content-Length") or 0)
++                if collecting and not 1 <= n <= 65536:
++                    return self._send(400, {"error": "无效的采集请求长度"})
++                if n:
+                     body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+                     if not isinstance(body, dict):
+                         raise ValueError
+-                except ValueError:
+-                    return self._send(400, {"error": "请求体须为 JSON 对象"})
++            except ValueError:
++                return self._send(400, {"error": "请求体须为 JSON 对象"})
+         try:
+-            code, obj = api_dispatch(self.server.app, method, u.path, q, body)
++            if collecting:
++                code, obj = 200, focus_tracker_browser.ingest(db, body)
++            else:
++                code, obj = api_dispatch(self.server.app, method, u.path, q, body)
+         except (ValueError, TypeError) as e:
+             code, obj = 400, {"error": str(e)}
+         except Exception as e:  # 不让单个请求拖垮后台
+@@ -3285,6 +3299,7 @@ def main():
+     pg.add_argument("-d", "--day", default="0")
+     pg.add_argument("--min", type=int, default=5, help="最少停留秒数（默认 5）")
+     pg.add_argument("--json", action="store_true", help="输出 JSON")
++    pg.add_argument("--browser", action="store_true", help="按浏览器标签页地址查看")
+     ev_p = sub.add_parser("events", help="查看某天番茄操作日志时间线")
+     ev_p.add_argument("-d", "--day", default="0")
+     ev_p.add_argument("--event", default="", help="过滤事件类型")
+@@ -3329,6 +3344,15 @@ def main():
+         return cmd_now()
+     if a.cmd == "pages":
+         day = parse_day(a.day)
++        if a.browser:
++            _, data = focus_tracker_browser.summarize(db, _range_from_query, {"day": day.isoformat(), "min_seconds": a.min})
++            if a.json:
++                print(json.dumps(data, ensure_ascii=False, indent=2))
++            else:
++                print(f"{day}  浏览器标签页停留 {fmt_dur(data['seconds'])}")
++                for page in data["pages"]:
++                    print(f"  {fmt_dur(page['seconds']):>9}  {page['title'] or page['url']}")
++            return 0
+         if a.json:
+             print(json.dumps(pages_json(load_conf(), day, min_seconds=a.min), ensure_ascii=False, indent=2))
+             return 0
