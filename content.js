@@ -1,0 +1,835 @@
+(function () {
+  'use strict';
+
+  const sessionPrefix = 'watch-session:';
+  const sessionKey = sessionPrefix + crypto.randomUUID();
+  const session = { courses: {} };
+  const timersKey = 'course-timers';
+  const initialTimer = { elapsedMs: 0, startedAt: null };
+  const savedSessions = new Map();
+  const watchedVideos = new Map();
+  const pendingRanges = new Map();
+  const requests = new Map();
+  const playerEvents = [
+    'playing',
+    'timeupdate',
+    'pause',
+    'waiting',
+    'ended',
+    'seeking',
+    'seeked',
+    'ratechange',
+    'loadstart',
+    'emptied',
+    'loadedmetadata',
+  ];
+
+  let lastUrl;
+  let route;
+  let playbackKey;
+  let player;
+  let playerSource;
+  let previousMedia;
+  let sample;
+  let collection;
+  let collectionStatus = '';
+  let originalSeconds = 0;
+  let latestPosition;
+  let timers = {};
+  let timerReady = false;
+  let timerPending = false;
+  let timerError = false;
+  let dirty = false;
+  let saving = false;
+  let readError = false;
+  let writeError = false;
+  let panel;
+
+  function positiveInteger(value) {
+    const number = Number(value);
+    return Number.isSafeInteger(number) && number > 0 ? number : null;
+  }
+
+  function videoId(value) {
+    const match = typeof value === 'string' && value.match(/^(BV[\da-z]{10}|av(\d+))$/i);
+    if (!match) return null;
+    return match[2] ? `av${match[2]}` : 'BV' + match[1].slice(2);
+  }
+
+  function readRoute(href) {
+    const url = new URL(href);
+    const { pathname, searchParams } = url;
+    const part = positiveInteger(searchParams.get('p')) ?? 1;
+
+    if (url.hostname === 'space.bilibili.com') {
+      const list = pathname.match(/^\/(\d+)\/lists\/(\d+)\/?$/);
+      const legacy = pathname.match(/^\/(\d+)\/channel\/collectiondetail\/?$/);
+      const mid = list?.[1] ?? legacy?.[1];
+      const seasonId = positiveInteger(list?.[2] ?? searchParams.get('sid'));
+
+      if (!mid || !seasonId || searchParams.get('type') === 'series') return null;
+      return { id: `space:${mid}:${seasonId}`, mid, seasonId };
+    }
+
+    const video = pathname.match(/^\/video\/([^/]+)/);
+    const id = videoId(video?.[1]);
+    if (id) return { id: `${id}:${part}`, video: id, part };
+
+    const pgc = pathname.match(/^\/bangumi\/play\/(ep|ss)(\d+)\/?$/);
+    if (pgc) return { id: pgc[1] + pgc[2], pgc: pgc[1], pgcId: Number(pgc[2]) };
+
+    const playlist = pathname.match(/^\/(?:list|medialist\/play)\/(\d+)\/?$/);
+    const seasonId = positiveInteger(searchParams.get('business_id'));
+    if (!playlist || !seasonId || searchParams.get('business') !== 'space_season') return null;
+
+    const oid = searchParams.get('oid');
+    const playingVideo =
+      videoId(searchParams.get('bvid')) ?? videoId(oid) ?? (positiveInteger(oid) ? `av${oid}` : null);
+
+    return {
+      id: `playlist:${playlist[1]}:${seasonId}:${playingVideo}:${part}`,
+      mid: playlist[1],
+      seasonId,
+      video: playingVideo,
+      part,
+    };
+  }
+
+  function requestData(path, params) {
+    const url = new URL(path, 'https://api.bilibili.com');
+    url.search = new URLSearchParams(params).toString();
+    const key = url.href;
+    if (requests.has(key)) return requests.get(key);
+
+    const request = fetch(key, {
+      credentials: 'include',
+      signal: AbortSignal.timeout(10000),
+    }).then(async (response) => {
+      if (!response.ok) throw new Error('无法读取 B 站视频信息');
+      const body = await response.json();
+      if (body?.code !== 0) throw new Error('B 站视频信息暂不可用');
+      return body.data ?? body.result;
+    });
+
+    const cached = request.catch((error) => {
+      requests.delete(key);
+      throw error;
+    });
+    requests.set(key, cached);
+    return cached;
+  }
+
+  function getVideo(video, embedded) {
+    const matches = embedded && (embedded.bvid === video || `av${embedded.aid}` === video);
+    if (matches && (embedded.ugc_season || embedded.pages?.length > 1)) return Promise.resolve(embedded);
+
+    const params = video.startsWith('BV') ? { bvid: video } : { aid: video.slice(2) };
+    return requestData('/x/web-interface/view', params).catch((error) => {
+      if (matches) return embedded;
+      throw error;
+    });
+  }
+
+  function contentKey(video, part) {
+    return `${video}:p${part}`;
+  }
+
+  function buildCollection(key, entries) {
+    if (
+      !entries.length ||
+      entries.some(([key, seconds]) => !key || !Number.isFinite(seconds) || seconds <= 0)
+    ) {
+      throw new Error('合集缺少完整的分集时长');
+    }
+    const parts = new Map();
+    let total = 0;
+    for (const [key, duration] of new Map(entries)) {
+      parts.set(key, { offset: total, duration });
+      total += duration;
+    }
+    return { key, parts, total };
+  }
+
+  function videoParts(video) {
+    return video.pages.map((page, index) => [
+      contentKey(video.bvid, positiveInteger(page.page) ?? index + 1),
+      Number(page.duration),
+    ]);
+  }
+
+  async function seasonCollection(season) {
+    const id = positiveInteger(season.id);
+    if (!id) throw new Error('无法识别合集编号');
+    const episodes = (season.sections ?? []).flatMap((section) => section.episodes ?? []);
+    const groups = await Promise.all(
+      episodes.map(async (episode) => {
+        const bvid = videoId(episode.bvid ?? episode.arc?.bvid);
+        if (!bvid?.startsWith('BV')) throw new Error('合集缺少作品编号');
+
+        const part = positiveInteger(episode.page?.page) ?? 1;
+        const seconds = Number(episode.page?.duration);
+        const archiveDuration = Number(episode.arc?.duration);
+        // 合集项有时只列出第一 P，详情里的 pages 才包含整个视频。
+        if (!Number.isFinite(seconds) || seconds <= 0 || part > 1 || archiveDuration > seconds) {
+          const video = await getVideo(bvid);
+          return videoParts(video);
+        }
+        return [[contentKey(bvid, part), seconds]];
+      }),
+    );
+    return buildCollection(`ugc:${id}`, groups.flat());
+  }
+
+  async function getCreatorCollection(current, video) {
+    if (!current.seasonId) {
+      if (video?.ugc_season) return seasonCollection(video.ugc_season);
+      const id = videoId(video?.bvid);
+      if (!id) throw new Error('无法识别视频编号');
+
+      const key = `video:${id}`;
+      if (video.pages?.length) return buildCollection(key, videoParts(video));
+
+      const total = Number(video.duration);
+      return { key, total: total > 0 && Number.isFinite(total) ? total : null };
+    }
+
+    if (Number(video?.ugc_season?.id) === current.seasonId) {
+      return seasonCollection(video.ugc_season);
+    }
+
+    // 空间合集接口会分页，通过首个作品的详情读取全部分集。
+    const list = await requestData('/x/polymer/web-space/seasons_archives_list', {
+      mid: current.mid,
+      season_id: current.seasonId,
+      sort_reverse: 'false',
+      page_size: 30,
+      page_num: 1,
+    });
+    const bvid = videoId(list?.archives?.[0]?.bvid);
+    if (!bvid) throw new Error('合集暂无可读取的作品');
+
+    const details = await getVideo(bvid);
+    if (Number(details?.ugc_season?.id) !== current.seasonId) {
+      throw new Error('作品详情未返回此合集');
+    }
+    return seasonCollection(details.ugc_season);
+  }
+
+  async function loadCollection(current, embeddedVideo) {
+    try {
+      let result;
+
+      if (current.pgc) {
+        const params = current.pgc === 'ep' ? { ep_id: current.pgcId } : { season_id: current.pgcId };
+        const season = await requestData('/pgc/view/web/season', params);
+        const seasonId = positiveInteger(season?.season_id);
+        if (!seasonId) throw new Error('无法识别番剧编号');
+
+        result = buildCollection(
+          `pgc:${seasonId}`,
+          (season.episodes ?? []).map((episode) => {
+            const id = positiveInteger(episode.id);
+            return [id ? `ep${id}` : null, Number(episode.duration) / 1000];
+          }),
+        );
+      } else {
+        const video = current.video
+          ? await getVideo(current.video, embeddedVideo).catch((error) => {
+              if (!current.seasonId) throw error;
+              return null;
+            })
+          : null;
+
+        if (route === current && video?.bvid && current.video?.startsWith('av')) {
+          setPlaybackKey(contentKey(video.bvid, current.part));
+        }
+        result = await getCreatorCollection(current, video);
+      }
+
+      if (route !== current) return;
+      collection = result;
+      collectionStatus = '';
+      rebuildWatchCoverage();
+      for (const [key, ranges] of pendingRanges) {
+        for (const [start, end] of ranges) recordPlayback(key, start, end);
+      }
+      pendingRanges.clear();
+      if (player && !player.paused) recordPosition();
+    } catch {
+      if (route !== current) return;
+      collectionStatus = '暂时无法读取合集信息';
+    }
+
+    render();
+  }
+
+  function setPlaybackKey(key) {
+    if (playbackKey === key) return;
+
+    if (playbackKey && player) {
+      previousMedia = { player, source: playerSource };
+    }
+    playbackKey = key;
+    sample = null;
+  }
+
+  function readPageContext() {
+    let snapshot;
+    const request = 'bilibili-watch-timer:read-context';
+    const reply = 'bilibili-watch-timer:page-context';
+
+    function receive(event) {
+      if (typeof event.detail !== 'string') return;
+      try {
+        snapshot = JSON.parse(event.detail);
+      } catch {
+        // 页面状态不可用时继续通过 B 站接口读取。
+      }
+    }
+
+    document.addEventListener(reply, receive, { once: true });
+    document.dispatchEvent(new Event(request));
+    document.removeEventListener(reply, receive);
+    return snapshot;
+  }
+
+  function syncRoute() {
+    if (lastUrl === location.href) return;
+    lastUrl = location.href;
+
+    const current = readRoute(lastUrl);
+    if (current?.id === route?.id) return;
+    route = current;
+    collection = null;
+    collectionStatus = '';
+    pendingRanges.clear();
+    rebuildWatchCoverage();
+
+    const context = current?.video || current?.pgc === 'ss' ? readPageContext() : undefined;
+    let key = null;
+    if (current?.video?.startsWith('BV')) key = contentKey(current.video, current.part);
+    if (current?.pgc === 'ep') key = current.id;
+    if (current?.pgc === 'ss') {
+      const seasonId = positiveInteger(context?.seasonId);
+      const episodeId = positiveInteger(context?.episodeId);
+      if (seasonId === current.pgcId && episodeId) key = `ep${episodeId}`;
+    }
+    setPlaybackKey(key);
+
+    if (current) {
+      if (!panel) panel = createPanel();
+      if (current.seasonId || current.pgc) collectionStatus = '正在读取合集…';
+      void loadCollection(current, context?.video);
+    }
+    render();
+  }
+
+  // 合并同一分集的播放区间，返回这次新增的覆盖时长。
+  function mergeWatchRange(ranges, start, end) {
+    let first = ranges.findIndex((range) => range[1] >= start);
+    if (first === -1) first = ranges.length;
+
+    const existing = ranges[first];
+    if (existing && existing[0] <= start && existing[1] >= end) return 0;
+
+    let last = first;
+    let overlap = 0;
+    while (last < ranges.length && ranges[last][0] <= end) {
+      const [rangeStart, rangeEnd] = ranges[last];
+      start = Math.min(start, rangeStart);
+      end = Math.max(end, rangeEnd);
+      overlap += rangeEnd - rangeStart;
+      last += 1;
+    }
+    ranges.splice(first, last - first, [start, end]);
+    return Math.max(0, end - start - overlap);
+  }
+
+  function addWatchedRange(key, start, end) {
+    let ranges = watchedVideos.get(key);
+    if (!ranges) {
+      ranges = [];
+      watchedVideos.set(key, ranges);
+    }
+
+    const added = mergeWatchRange(ranges, start, end);
+    originalSeconds += added;
+    return added > 0;
+  }
+
+  function recordPlayback(key, start, end) {
+    // 首次打开视频时，等合集归属查到后再保存已经播放的区间。
+    if (!collection) {
+      let ranges = pendingRanges.get(key);
+      if (!ranges) {
+        ranges = [];
+        pendingRanges.set(key, ranges);
+      }
+      mergeWatchRange(ranges, start, end);
+      return;
+    }
+
+    if (addWatchedRange(key, start, end)) {
+      const { videos } = getCourseRecord();
+      const ranges = (videos[key] ??= []);
+      mergeWatchRange(ranges, start, end);
+      dirty = true;
+    }
+  }
+
+  function getCourseRecord() {
+    return (session.courses[collection.key] ??= { videos: {} });
+  }
+
+  function getCurrentPlayer() {
+    if (!playbackKey || !player) return null;
+    const source = player.currentSrc || player.src || '';
+    return previousMedia?.player === player && previousMedia.source === source ? null : player;
+  }
+
+  function recordPosition(allowZero = false) {
+    const activePlayer = getCurrentPlayer();
+    if (!collection || !activePlayer || activePlayer.seeking) return;
+
+    const seconds = activePlayer.currentTime;
+    if (!Number.isFinite(seconds) || seconds < 0 || (!allowZero && seconds === 0)) return;
+
+    const record = getCourseRecord();
+    if (record.position?.key === playbackKey && record.position.seconds === seconds) return;
+
+    // 合集目录页没有播放器，展示这门课最近一次记录的播放位置。
+    const position = { key: playbackKey, seconds, updatedAt: Date.now() };
+    record.position = position;
+    latestPosition = position;
+    dirty = true;
+  }
+
+  function samplePlayback(ending = false) {
+    if (!playbackKey || !player) return;
+
+    const source = player.currentSrc || player.src || '';
+    if (playerSource !== source) {
+      playerSource = source;
+      sample = null;
+    }
+
+    if (previousMedia?.player === player && previousMedia.source === source) return;
+    previousMedia = null;
+
+    const { currentTime: position, playbackRate: rate } = player;
+    if (player.seeking || !Number.isFinite(position) || !Number.isFinite(rate) || rate <= 0) {
+      sample = null;
+      return;
+    }
+
+    const now = performance.now();
+    const last = sample;
+    const paused = player.paused || player.ended;
+    sample = ending || paused ? null : { position, now, rate };
+
+    if (!last) return;
+    const original = position - last.position;
+    const elapsed = (now - last.now) / 1000;
+
+    // 时间轴前进量与播放速度不符时，视为跳转，避免把中间的内容记作已看。
+    if (original <= 0 || elapsed <= 0 || original > elapsed * last.rate + 0.2) return;
+
+    recordPlayback(playbackKey, last.position, position);
+  }
+
+  function onPlayerEvent(event) {
+    syncRoute();
+    if (event.currentTarget !== player || !playbackKey) return;
+
+    switch (event.type) {
+      case 'emptied':
+      case 'loadstart':
+      case 'loadedmetadata':
+        previousMedia = null;
+        sample = null;
+        break;
+      case 'seeking':
+        sample = null;
+        break;
+      case 'pause':
+      case 'waiting':
+      case 'ended':
+        samplePlayback(true);
+        break;
+      default:
+        samplePlayback();
+    }
+
+    if (event.type === 'timeupdate' || event.type === 'seeked' || event.type === 'ended') {
+      recordPosition(event.type === 'seeked');
+    }
+    if (event.type === 'pause' || event.type === 'ended') {
+      void saveSession();
+      render();
+    }
+  }
+
+  function syncPlayer() {
+    const candidates = playbackKey
+      ? document.querySelectorAll(
+          ':is(#bilibili-player, #bofqi, .bpx-player-video-wrap, .bpx-player-video-area) :is(video, bwp-video)',
+        )
+      : [];
+    const next = [...candidates].find(
+      (node) => Number.isFinite(node.currentTime) && typeof node.paused === 'boolean',
+    );
+    if (next === player) return;
+
+    for (const event of playerEvents) {
+      player?.removeEventListener(event, onPlayerEvent);
+      next?.addEventListener(event, onPlayerEvent);
+    }
+    player = next;
+    playerSource = player?.currentSrc || player?.src || '';
+    sample = null;
+    samplePlayback();
+  }
+
+  function updateSavedSession(key, saved) {
+    if (saved) {
+      savedSessions.set(key, saved);
+    } else {
+      savedSessions.delete(key);
+    }
+  }
+
+  function rebuildWatchCoverage() {
+    watchedVideos.clear();
+    originalSeconds = 0;
+    latestPosition = undefined;
+    if (!collection) return;
+
+    for (const record of [...savedSessions.values(), session]) {
+      const courseRecord = record.courses?.[collection.key];
+      const position = courseRecord?.position;
+      if (position && (!latestPosition || position.updatedAt >= latestPosition.updatedAt)) {
+        latestPosition = position;
+      }
+      const videos = courseRecord?.videos ?? record.videos;
+      if (!videos) continue;
+
+      for (const [key, ranges] of Object.entries(videos)) {
+        if (!record.courses && !collection.parts?.has(key)) continue;
+        if (!Array.isArray(ranges)) continue;
+        for (const range of ranges) {
+          if (!Array.isArray(range)) continue;
+          const [start, end] = range;
+          if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > start) {
+            addWatchedRange(key, start, end);
+          }
+        }
+      }
+    }
+  }
+
+  function isOtherSession(key) {
+    return key !== sessionKey && key.startsWith(sessionPrefix);
+  }
+
+  async function connectStorage() {
+    // 先监听变更，避免初始快照覆盖其他标签页刚保存的进度。
+    let changedDuringLoad = new Set();
+    chrome.storage.local.onChanged.addListener((changes) => {
+      let coverageChanged = false;
+      for (const [key, { newValue }] of Object.entries(changes)) {
+        if (key === timersKey) {
+          changedDuringLoad?.add(key);
+          timers = newValue ?? {};
+        } else if (isOtherSession(key)) {
+          changedDuringLoad?.add(key);
+          updateSavedSession(key, newValue);
+          coverageChanged = true;
+        }
+      }
+      if (coverageChanged) rebuildWatchCoverage();
+      render();
+    });
+
+    try {
+      const records = await chrome.storage.local.get(null);
+      if (!changedDuringLoad.has(timersKey)) timers = records[timersKey] ?? {};
+      timerReady = true;
+      for (const [key, saved] of Object.entries(records)) {
+        if (isOtherSession(key) && !changedDuringLoad.has(key)) updateSavedSession(key, saved);
+      }
+    } catch {
+      readError = true;
+    } finally {
+      changedDuringLoad = null;
+      rebuildWatchCoverage();
+      render();
+    }
+  }
+
+  async function saveSession() {
+    if (!dirty || saving) return;
+
+    saving = true;
+    dirty = false;
+    try {
+      await chrome.storage.local.set({ [sessionKey]: session });
+      writeError = false;
+    } catch {
+      dirty = true;
+      writeError = true;
+    } finally {
+      saving = false;
+      render();
+    }
+  }
+
+  function formatDuration(seconds) {
+    const total = Math.floor(seconds);
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor(total / 60) % 60;
+    const rest = String(total % 60).padStart(2, '0');
+    if (hours) return `${hours}:${String(minutes).padStart(2, '0')}:${rest}`;
+    return `${minutes}:${rest}`;
+  }
+
+  function formatEstimate(seconds) {
+    const minutes = Math.floor(seconds / 60);
+    const hours = String(Math.floor(minutes / 60)).padStart(2, '0');
+    return `${hours}:${String(minutes % 60).padStart(2, '0')}`;
+  }
+
+  async function onTimerClick() {
+    if (!timerReady || timerPending || !collection) return;
+
+    timerPending = true;
+    renderTimer();
+
+    try {
+      const result = await chrome.runtime.sendMessage({
+        type: 'set-course-timer',
+        course: collection.key,
+        running: getCourseTimer().startedAt === null,
+      });
+      timerError = !result?.ok;
+    } catch {
+      timerError = true;
+    } finally {
+      timerPending = false;
+      render();
+    }
+  }
+
+  function createPanel() {
+    const host = document.createElement('div');
+    host.id = 'bilibili-watch-timer';
+    const shadow = host.attachShadow({ mode: 'closed' });
+    shadow.innerHTML = `
+      <style>
+        :host { all: initial; position: fixed; bottom: 20px; left: 20px; z-index: 10000; color-scheme: dark; }
+        :host([hidden]), [hidden] { display: none !important; }
+        .widget { display: grid; justify-items: start; gap: 6px; color: #fff; font: 14px/1.5 system-ui, sans-serif; }
+        button, details { box-sizing: border-box; color: inherit; background: #000; border: 1px solid #383838;
+          border-radius: 10px; box-shadow: 0 3px 14px #0005; }
+        button { display: grid; place-items: center; width: 42px; height: 40px; padding: 0; cursor: pointer; }
+        button:disabled { opacity: 0.65; cursor: default; }
+        button:focus-visible, summary:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+        .icon { width: 0; height: 0; border-block: 7px solid transparent; border-left: 11px solid #ff656b;
+          margin-left: 2px; }
+        button[data-running="true"] .icon { box-sizing: border-box; width: 12px; height: 14px; margin-left: 0;
+          border: solid #67df89; border-width: 0 4px; }
+        details { position: relative; }
+        details[open] { width: min(270px, calc(100vw - 40px)); }
+        summary { display: flex; align-items: center; gap: 11px; padding: 7px 11px; list-style: none;
+          cursor: pointer; font-weight: 600; }
+        summary::-webkit-details-marker { display: none; }
+        summary::after { content: ""; display: block; width: 6px; height: 6px; border: solid #fff;
+          border-width: 1.5px 0 0 1.5px; transform: translateY(2px) rotate(45deg); }
+        details[open] summary { position: absolute; top: 5px; right: 5px; width: 28px; height: 28px;
+          justify-content: center; padding: 0; border-radius: 5px; }
+        details[open] summary::after { transform: translateY(-2px) rotate(225deg); }
+        details[open] .collapsed-time { display: none; }
+        .body { padding: 12px 14px; }
+        dl, p { margin: 0; }
+        dl > div, .progress-heading, .progress-row { display: flex; align-items: center;
+          justify-content: space-between; gap: 10px; }
+        dl { padding-right: 26px; }
+        dd, .fraction, .percent, .collapsed-time { margin: 0; font-variant-numeric: tabular-nums; }
+        .progress, .status { border-top: 1px solid #383838; margin-top: 9px; padding-top: 8px; }
+        .progress-heading { flex-wrap: wrap; }
+        .progress-row { margin-top: 4px; }
+        .estimated-time { margin-top: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
+        .fraction, .status, .storage { font-size: 12px; }
+        progress { appearance: none; display: block; min-width: 0; flex: 1; height: 6px; border: 0;
+          border-radius: 999px; overflow: hidden; background: #383838; }
+        progress::-webkit-progress-bar { background: #383838; }
+        progress::-webkit-progress-value { background: #fff; border-radius: inherit; }
+        .percent { min-width: 5ch; text-align: right; }
+      </style>
+      <div class="widget">
+        <button class="timer" type="button" data-running="false" aria-label="开始计时" disabled>
+          <span class="icon" aria-hidden="true"></span>
+        </button>
+        <details>
+          <summary aria-label="展开计时面板"><span class="collapsed-time">0:00</span></summary>
+          <div class="body">
+            <dl>
+              <div><dt>实际耗时</dt><dd class="actual">0:00</dd></div>
+              <div><dt>原速累计</dt><dd class="original">0:00</dd></div>
+              <div><dt>单位耗时</dt><dd class="unit-time">—</dd></div>
+            </dl>
+            <div class="progress" hidden>
+              <div class="progress-heading">
+                <strong>当前进度</strong>
+                <span class="fraction"></span>
+              </div>
+              <div class="progress-row">
+                <progress max="1" aria-label="当前进度"></progress>
+                <span class="percent"></span>
+              </div>
+              <p class="estimated-time">预计：—</p>
+            </div>
+            <p class="status" hidden></p>
+            <p class="storage" hidden></p>
+          </div>
+        </details>
+      </div>
+    `;
+
+    const button = shadow.querySelector('.timer');
+    const details = shadow.querySelector('details');
+    const summary = details.querySelector('summary');
+    button.addEventListener('click', onTimerClick);
+    details.addEventListener('toggle', () => {
+      summary.setAttribute('aria-label', details.open ? '收起计时面板' : '展开计时面板');
+      if (details.open) render();
+    });
+    document.body.append(host);
+
+    return {
+      host,
+      button,
+      details,
+      collapsedTime: summary.querySelector('.collapsed-time'),
+      actual: shadow.querySelector('.actual'),
+      original: shadow.querySelector('.original'),
+      unitTime: shadow.querySelector('.unit-time'),
+      estimatedTime: shadow.querySelector('.estimated-time'),
+      section: shadow.querySelector('.progress'),
+      fraction: shadow.querySelector('.fraction'),
+      progress: shadow.querySelector('progress'),
+      percent: shadow.querySelector('.percent'),
+      status: shadow.querySelector('.status'),
+      storage: shadow.querySelector('.storage'),
+    };
+  }
+
+  function getCourseTimer() {
+    return timers[collection?.key] ?? initialTimer;
+  }
+
+  function getActualSeconds() {
+    const timer = getCourseTimer();
+    const currentRun = timer.startedAt === null ? 0 : Math.max(0, Date.now() - timer.startedAt);
+    return (timer.elapsedMs + currentRun) / 1000;
+  }
+
+  function renderTimer(actual = getActualSeconds()) {
+    if (!panel || !route) return;
+
+    const running = getCourseTimer().startedAt !== null;
+    const duration = formatDuration(actual);
+
+    panel.button.dataset.running = String(running);
+    panel.button.disabled = !timerReady || timerPending || !collection;
+    panel.button.setAttribute('aria-label', running ? '暂停计时' : '开始计时');
+    if (panel.collapsedTime.textContent !== duration) {
+      panel.collapsedTime.textContent = duration;
+      panel.actual.textContent = duration;
+    }
+  }
+
+  function renderProgress(unitTime) {
+    const activePlayer = getCurrentPlayer();
+    const duration = collection?.total ?? activePlayer?.duration;
+    panel.section.hidden = !Number.isFinite(duration) || duration <= 0;
+    if (panel.section.hidden) return;
+
+    const key = activePlayer ? playbackKey : (latestPosition?.key ?? playbackKey);
+    const part = collection?.parts?.get(key);
+    const currentTime = activePlayer?.currentTime ?? latestPosition?.seconds ?? 0;
+    const partDuration = part?.duration ?? duration;
+    const currentPosition = Number.isFinite(currentTime)
+      ? Math.max(0, Math.min(currentTime, partDuration))
+      : 0;
+    const position = (part?.offset ?? 0) + currentPosition;
+    const fraction = position / duration;
+    panel.fraction.textContent = `${formatDuration(position)} / ${formatDuration(duration)}`;
+    panel.percent.textContent = `${(fraction * 100).toFixed(1)}%`;
+    panel.progress.value = fraction;
+
+    const remaining = Math.max(0, duration - position);
+    if (remaining > 0 && unitTime === null) {
+      panel.estimatedTime.textContent = '预计：—';
+      return;
+    }
+
+    const estimate = remaining * (unitTime ?? 0);
+    panel.estimatedTime.textContent = `预计：${formatEstimate(estimate)}后完成`;
+  }
+
+  function render() {
+    if (!panel) return;
+    panel.host.hidden = !route;
+    if (!route) return;
+
+    const actual = getActualSeconds();
+    renderTimer(actual);
+    if (!panel.details.open) return;
+
+    panel.original.textContent = formatDuration(originalSeconds);
+
+    const unitTime = actual > 0 && originalSeconds > 0 ? actual / originalSeconds : null;
+    let unitTimeLabel = '—';
+    if (unitTime !== null) {
+      const ratio = unitTime < 0.01 ? '<0.01' : unitTime.toFixed(2);
+      unitTimeLabel = `${ratio} 分钟/分钟`;
+    }
+    panel.unitTime.textContent = unitTimeLabel;
+
+    const storageStatus = timerError
+      ? '计时状态更新失败'
+      : writeError
+        ? '保存失败，正在重试'
+        : readError
+          ? '暂时无法读取历史记录'
+          : '';
+    panel.storage.hidden = !storageStatus;
+    panel.storage.textContent = storageStatus;
+    panel.status.hidden = !collectionStatus;
+    panel.status.textContent = collectionStatus;
+    renderProgress(unitTime);
+  }
+
+  void connectStorage();
+  addEventListener('pagehide', () => {
+    samplePlayback();
+    void saveSession();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      samplePlayback();
+      void saveSession();
+    }
+  });
+
+  syncRoute();
+  syncPlayer();
+  setInterval(() => {
+    syncRoute();
+    syncPlayer();
+    render();
+  }, 250);
+  setInterval(() => {
+    void saveSession();
+  }, 2000);
+})();

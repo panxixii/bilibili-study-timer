@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "B站观看计时",
+  "version": "1.3.0",
+  "description": "记录学习耗时和观看进度，估算学完剩余内容所需时间。",
+  "permissions": ["storage"],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.bilibili.com/video/*",
+        "https://www.bilibili.com/list/*",
+        "https://www.bilibili.com/medialist/play/*",
+        "https://www.bilibili.com/bangumi/play/*"
+      ],
+      "js": ["page-context.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.bilibili.com/video/*",
+        "https://www.bilibili.com/list/*",
+        "https://www.bilibili.com/medialist/play/*",
+        "https://www.bilibili.com/bangumi/play/*",
+        "https://space.bilibili.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "background": {
+    "service_worker": "background.js"
+  }
+}
