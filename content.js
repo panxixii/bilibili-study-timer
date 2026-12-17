@@ -280,9 +280,10 @@
     return seasonCollection(details.ugc_season);
   }
 
-  async function loadCollection(current, embeddedVideo) {
+  async function loadCollection(current, embeddedVideo, knownCollection, routeKey) {
     try {
       let result;
+      let video = null;
 
       if (current.pgc) {
         const params = current.pgc === 'ep' ? { ep_id: current.pgcId } : { season_id: current.pgcId };
@@ -302,7 +303,7 @@
           }),
         );
       } else {
-        const video = current.video
+        video = current.video
           ? await getVideo(current.video, embeddedVideo).catch((error) => {
               if (!current.seasonId) throw error;
               return null;
@@ -316,6 +317,16 @@
       }
 
       if (route !== current) return;
+      const resolvedKey =
+        routeKey ?? (video?.bvid ? contentKey(video.bvid, current.part) : null);
+      const expectedSeasonId = positiveInteger(current.seasonId ?? video?.ugc_season?.id);
+      const knownCollectionMatches = knownCollection?.episodes?.some(
+        (episode) => episode.key === resolvedKey,
+      );
+      const knownCollectionIsExpectedSeason =
+        !expectedSeasonId || knownCollection?.key === `ugc:${expectedSeasonId}`;
+      // B 站切换分集时可能暂时不返回合集信息，沿用已确认包含当前分集的合集。
+      if (knownCollectionMatches && knownCollectionIsExpectedSeason) result = knownCollection;
       collection = result;
       collectionStatus = '';
       applyCourseRange();
@@ -371,27 +382,42 @@
 
     const current = readRoute(lastUrl);
     if (current?.id === route?.id) return;
+    const previousCollection = collection;
     route = current;
-    collection = null;
     collectionStatus = '';
     pendingRanges.clear();
-    rebuildWatchCoverage();
 
     const context = current?.video || current?.pgc === 'ss' ? readPageContext() : undefined;
+    const contextVideo = videoId(context?.video?.bvid);
+    const contextMatchesRoute = current?.video?.startsWith('BV')
+      ? contextVideo === current.video
+      : current?.video?.startsWith('av') && `av${positiveInteger(context?.video?.aid)}` === current.video;
     let key = null;
     if (current?.video?.startsWith('BV')) key = contentKey(current.video, current.part);
+    else if (current?.video?.startsWith('av') && contextMatchesRoute && contextVideo) {
+      key = contentKey(contextVideo, current.part);
+    }
     if (current?.pgc === 'ep') key = current.id;
     if (current?.pgc === 'ss') {
       const seasonId = positiveInteger(context?.seasonId);
       const episodeId = positiveInteger(context?.episodeId);
       if (seasonId === current.pgcId && episodeId) key = `ep${episodeId}`;
     }
+
+    const contextSeasonId = contextMatchesRoute ? context?.video?.ugc_season?.id : null;
+    const expectedSeasonId = positiveInteger(current?.seasonId ?? contextSeasonId);
+    const candidateMatches = previousCollection?.episodes?.some((episode) => episode.key === key);
+    const candidateIsExpectedSeason =
+      !expectedSeasonId || previousCollection?.key === `ugc:${expectedSeasonId}`;
+    collection = candidateMatches && candidateIsExpectedSeason ? previousCollection : null;
+    if (collection) applyCourseRange();
+    else rebuildWatchCoverage();
     setPlaybackKey(key);
 
     if (current) {
       if (!panel) panel = createPanel();
       if (current.seasonId || current.pgc) collectionStatus = '正在读取合集…';
-      void loadCollection(current, context?.video);
+      void loadCollection(current, context?.video, previousCollection, key);
     }
     render();
   }
@@ -863,7 +889,8 @@
         .progress, .status { border-top: 1px solid #383838; margin-top: 9px; padding-top: 8px; }
         .progress-heading { flex-wrap: wrap; }
         .progress-row { margin-top: 4px; }
-        .actual-value { display: flex; align-items: center; gap: 6px; }
+        .actual-value { display: flex; align-items: center; }
+        .clear-row { display: flex; justify-content: flex-end; margin-top: 8px; }
         .clear-timer { width: auto; height: 24px; padding: 2px 7px; font: inherit; font-size: 11px; }
         .estimated-time { margin-top: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
         .selection { border-top: 1px solid #383838; margin-top: 9px; padding-top: 8px; }
@@ -890,13 +917,13 @@
           <summary aria-label="展开计时面板"><span class="collapsed-time">0:00</span></summary>
           <div class="body">
             <dl>
-              <div><dt>实际耗时</dt><dd class="actual-value">
-                <span class="actual">0:00</span>
-                <button class="clear-timer" type="button" aria-label="清空当前合集的实际耗时和原速累计">清空</button>
-              </dd></div>
+              <div><dt>实际耗时</dt><dd class="actual-value"><span class="actual">0:00</span></dd></div>
               <div><dt>原速累计</dt><dd class="original">0:00</dd></div>
               <div><dt>单位耗时</dt><dd class="unit-time">—</dd></div>
             </dl>
+            <div class="clear-row">
+              <button class="clear-timer" type="button" aria-label="清空当前合集的实际耗时和原速累计">清空</button>
+            </div>
             <div class="progress" hidden>
               <div class="progress-heading">
                 <strong>当前进度</strong>
