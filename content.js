@@ -1118,12 +1118,7 @@
     panel.progress.value = fraction;
 
     const remaining = Math.max(0, duration - position);
-    if (remaining > 0 && unitTime === null) {
-      panel.estimatedTime.textContent = '预计：—';
-      return;
-    }
-
-    const estimate = remaining * (unitTime ?? 0);
+    const estimate = unitTime === null ? remaining : remaining * unitTime;
     panel.estimatedTime.textContent = `预计：${formatEstimate(estimate)}后完成`;
   }
 
