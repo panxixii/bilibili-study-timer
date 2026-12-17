@@ -6,6 +6,7 @@
   const session = { courses: {} };
   const timersKey = 'course-timers';
   const courseRangePrefix = 'course-range:';
+  const courseResetPrefix = 'course-reset:';
   const initialTimer = { elapsedMs: 0, startedAt: null };
   const savedSessions = new Map();
   const courseRanges = new Map();
@@ -633,6 +634,21 @@
     }
   }
 
+  function clearCoursePlayback(courseKey, videoKeys) {
+    const currentCourse = session.courses[courseKey];
+    if (currentCourse) delete currentCourse.videos;
+
+    const keys = new Set(videoKeys);
+    for (const record of savedSessions.values()) {
+      const courseData = record.courses?.[courseKey];
+      if (courseData) delete courseData.videos;
+      if (record.videos) {
+        for (const videoKey of keys) delete record.videos[videoKey];
+      }
+    }
+    rebuildWatchCoverage();
+  }
+
   function rebuildWatchCoverage() {
     watchedVideos.clear();
     originalSeconds = 0;
@@ -675,6 +691,16 @@
         if (key === timersKey) {
           changedDuringLoad?.add(key);
           timers = newValue ?? {};
+        } else if (key.startsWith(courseResetPrefix)) {
+          changedDuringLoad?.add(sessionKey);
+          const courseKey = decodeURIComponent(key.slice(courseResetPrefix.length));
+          const videoKeys =
+            collection?.key === courseKey
+              ? (collection.episodes?.map((episode) => episode.key) ?? [])
+              : [];
+          clearCoursePlayback(courseKey, videoKeys);
+          dirty = true;
+          coverageChanged = true;
         } else if (key.startsWith(courseRangePrefix)) {
           changedDuringLoad?.add(key);
           const courseKey = decodeURIComponent(key.slice(courseRangePrefix.length));
@@ -773,6 +799,32 @@
     }
   }
 
+  async function onClearTimerClick() {
+    if (!timerReady || timerPending || !collection) return;
+
+    timerPending = true;
+    renderTimer();
+
+    try {
+      const result = await chrome.runtime.sendMessage({
+        type: 'clear-course-stats',
+        course: collection.key,
+        videoKeys: collection.episodes?.map((episode) => episode.key) ?? [],
+      });
+      timerError = !result?.ok;
+      if (result?.ok) {
+        const videoKeys = collection.episodes?.map((episode) => episode.key) ?? [];
+        clearCoursePlayback(collection.key, videoKeys);
+        render();
+      }
+    } catch {
+      timerError = true;
+    } finally {
+      timerPending = false;
+      render();
+    }
+  }
+
   function createPanel() {
     const host = document.createElement('div');
     host.id = 'bilibili-watch-timer';
@@ -811,6 +863,8 @@
         .progress, .status { border-top: 1px solid #383838; margin-top: 9px; padding-top: 8px; }
         .progress-heading { flex-wrap: wrap; }
         .progress-row { margin-top: 4px; }
+        .actual-value { display: flex; align-items: center; gap: 6px; }
+        .clear-timer { width: auto; height: 24px; padding: 2px 7px; font: inherit; font-size: 11px; }
         .estimated-time { margin-top: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
         .selection { border-top: 1px solid #383838; margin-top: 9px; padding-top: 8px; }
         .range-toggle { width: auto; height: 30px; padding: 4px 10px; font: inherit; }
@@ -836,7 +890,10 @@
           <summary aria-label="展开计时面板"><span class="collapsed-time">0:00</span></summary>
           <div class="body">
             <dl>
-              <div><dt>实际耗时</dt><dd class="actual">0:00</dd></div>
+              <div><dt>实际耗时</dt><dd class="actual-value">
+                <span class="actual">0:00</span>
+                <button class="clear-timer" type="button" aria-label="清空当前合集的实际耗时和原速累计">清空</button>
+              </dd></div>
               <div><dt>原速累计</dt><dd class="original">0:00</dd></div>
               <div><dt>单位耗时</dt><dd class="unit-time">—</dd></div>
             </dl>
@@ -871,7 +928,9 @@
     const rangeToggle = shadow.querySelector('.range-toggle');
     const rangePicker = shadow.querySelector('.range-picker');
     const episodeList = shadow.querySelector('.episode-list');
+    const clearTimerButton = shadow.querySelector('.clear-timer');
     button.addEventListener('click', onTimerClick);
+    clearTimerButton.addEventListener('click', onClearTimerClick);
     rangeToggle.addEventListener('click', () => {
       rangePicker.hidden = !rangePicker.hidden;
       rangeToggle.setAttribute('aria-expanded', String(!rangePicker.hidden));
@@ -903,6 +962,7 @@
     return {
       host,
       button,
+      clearTimerButton,
       details,
       collapsedTime: summary.querySelector('.collapsed-time'),
       actual: shadow.querySelector('.actual'),
@@ -941,6 +1001,7 @@
 
     panel.button.dataset.running = String(running);
     panel.button.disabled = !timerReady || timerPending || !collection;
+    panel.clearTimerButton.disabled = !timerReady || timerPending || !collection;
     panel.button.setAttribute('aria-label', running ? '暂停计时' : '开始计时');
     if (panel.collapsedTime.textContent !== duration) {
       panel.collapsedTime.textContent = duration;
