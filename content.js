@@ -5,8 +5,11 @@
   const sessionKey = sessionPrefix + crypto.randomUUID();
   const session = { courses: {} };
   const timersKey = 'course-timers';
+  const courseRangePrefix = 'course-range:';
+  const courseResetPrefix = 'course-reset:';
   const initialTimer = { elapsedMs: 0, startedAt: null };
   const savedSessions = new Map();
+  const courseRanges = new Map();
   const watchedVideos = new Map();
   const pendingRanges = new Map();
   const requests = new Map();
@@ -32,6 +35,7 @@
   let previousMedia;
   let sample;
   let progressGesture;
+  let renderedSelectionSignature = '';
   let collection;
   let collectionStatus = '';
   let originalSeconds = 0;
@@ -138,24 +142,84 @@
   function buildCollection(key, entries) {
     if (
       !entries.length ||
-      entries.some(([key, seconds]) => !key || !Number.isFinite(seconds) || seconds <= 0)
+      entries.some(([partKey, seconds]) => !partKey || !Number.isFinite(seconds) || seconds <= 0)
     ) {
       throw new Error('合集缺少完整的分集时长');
     }
-    const parts = new Map();
-    let total = 0;
-    for (const [key, duration] of new Map(entries)) {
-      parts.set(key, { offset: total, duration });
-      total += duration;
+
+    const uniqueEntries = new Map();
+    for (const [partKey, duration, title] of entries) {
+      if (!uniqueEntries.has(partKey)) uniqueEntries.set(partKey, { duration, title });
     }
-    return { key, parts, total };
+
+    const episodes = [...uniqueEntries].map(([partKey, entry], index) => ({
+      key: partKey,
+      duration: entry.duration,
+      title: entry.title || `第${index + 1}集`,
+    }));
+    return { key, episodes, parts: new Map(), total: 0 };
   }
 
   function videoParts(video) {
     return video.pages.map((page, index) => [
       contentKey(video.bvid, positiveInteger(page.page) ?? index + 1),
       Number(page.duration),
+      page.part,
     ]);
+  }
+
+  function rangeStorageKey(courseKey) {
+    return courseRangePrefix + encodeURIComponent(courseKey);
+  }
+
+  function applyCourseRange() {
+    if (!collection?.episodes?.length) return;
+
+    const { episodes } = collection;
+    const saved = courseRanges.get(collection.key);
+    let startIndex = episodes.findIndex((episode) => episode.key === saved?.startKey);
+    let endIndex = episodes.findIndex((episode) => episode.key === saved?.endKey);
+
+    if (startIndex < 0) startIndex = 0;
+    if (endIndex < 0) endIndex = episodes.length - 1;
+    if (startIndex > endIndex) endIndex = startIndex;
+
+    const selectedEpisodes = episodes.slice(startIndex, endIndex + 1);
+    const parts = new Map();
+    let total = 0;
+    for (let index = 0; index < selectedEpisodes.length; index += 1) {
+      const episode = selectedEpisodes[index];
+      parts.set(episode.key, {
+        offset: total,
+        duration: episode.duration,
+        index: startIndex + index,
+      });
+      total += episode.duration;
+    }
+
+    collection.startIndex = startIndex;
+    collection.endIndex = endIndex;
+    collection.parts = parts;
+    collection.total = total;
+  }
+
+  function saveCourseRange(startIndex, endIndex) {
+    if (!collection?.episodes?.length) return;
+
+    const startKey = collection.episodes[startIndex].key;
+    const endKey = collection.episodes[endIndex].key;
+    const range = { startKey, endKey };
+    courseRanges.set(collection.key, range);
+    renderedSelectionSignature = '';
+    applyCourseRange();
+    rebuildWatchCoverage();
+    renderSelection();
+    render();
+
+    chrome.storage.local.set({ [rangeStorageKey(collection.key)]: range }).catch(() => {
+      writeError = true;
+      render();
+    });
   }
 
   async function seasonCollection(season) {
@@ -230,7 +294,11 @@
           `pgc:${seasonId}`,
           (season.episodes ?? []).map((episode) => {
             const id = positiveInteger(episode.id);
-            return [id ? `ep${id}` : null, Number(episode.duration) / 1000];
+            return [
+              id ? `ep${id}` : null,
+              Number(episode.duration) / 1000,
+              episode.show_title || episode.long_title || episode.title,
+            ];
           }),
         );
       } else {
@@ -250,7 +318,9 @@
       if (route !== current) return;
       collection = result;
       collectionStatus = '';
+      applyCourseRange();
       rebuildWatchCoverage();
+      renderSelection();
       for (const [key, ranges] of pendingRanges) {
         for (const [start, end] of ranges) recordPlayback(key, start, end);
       }
@@ -564,6 +634,21 @@
     }
   }
 
+  function clearCoursePlayback(courseKey, videoKeys) {
+    const currentCourse = session.courses[courseKey];
+    if (currentCourse) delete currentCourse.videos;
+
+    const keys = new Set(videoKeys);
+    for (const record of savedSessions.values()) {
+      const courseData = record.courses?.[courseKey];
+      if (courseData) delete courseData.videos;
+      if (record.videos) {
+        for (const videoKey of keys) delete record.videos[videoKey];
+      }
+    }
+    rebuildWatchCoverage();
+  }
+
   function rebuildWatchCoverage() {
     watchedVideos.clear();
     originalSeconds = 0;
@@ -606,6 +691,26 @@
         if (key === timersKey) {
           changedDuringLoad?.add(key);
           timers = newValue ?? {};
+        } else if (key.startsWith(courseResetPrefix)) {
+          changedDuringLoad?.add(sessionKey);
+          const courseKey = decodeURIComponent(key.slice(courseResetPrefix.length));
+          const videoKeys =
+            collection?.key === courseKey
+              ? (collection.episodes?.map((episode) => episode.key) ?? [])
+              : [];
+          clearCoursePlayback(courseKey, videoKeys);
+          dirty = true;
+          coverageChanged = true;
+        } else if (key.startsWith(courseRangePrefix)) {
+          changedDuringLoad?.add(key);
+          const courseKey = decodeURIComponent(key.slice(courseRangePrefix.length));
+          if (newValue) courseRanges.set(courseKey, newValue);
+          else courseRanges.delete(courseKey);
+          if (collection?.key === courseKey) {
+            applyCourseRange();
+            rebuildWatchCoverage();
+            renderSelection();
+          }
         } else if (isOtherSession(key)) {
           changedDuringLoad?.add(key);
           updateSavedSession(key, newValue);
@@ -619,6 +724,15 @@
     try {
       const records = await chrome.storage.local.get(null);
       if (!changedDuringLoad.has(timersKey)) timers = records[timersKey] ?? {};
+      for (const [key, range] of Object.entries(records)) {
+        if (key.startsWith(courseRangePrefix) && !changedDuringLoad.has(key)) {
+          courseRanges.set(decodeURIComponent(key.slice(courseRangePrefix.length)), range);
+        }
+      }
+      if (collection?.episodes?.length) {
+        applyCourseRange();
+        renderSelection();
+      }
       timerReady = true;
       for (const [key, saved] of Object.entries(records)) {
         if (isOtherSession(key) && !changedDuringLoad.has(key)) updateSavedSession(key, saved);
@@ -685,6 +799,32 @@
     }
   }
 
+  async function onClearTimerClick() {
+    if (!timerReady || timerPending || !collection) return;
+
+    timerPending = true;
+    renderTimer();
+
+    try {
+      const result = await chrome.runtime.sendMessage({
+        type: 'clear-course-stats',
+        course: collection.key,
+        videoKeys: collection.episodes?.map((episode) => episode.key) ?? [],
+      });
+      timerError = !result?.ok;
+      if (result?.ok) {
+        const videoKeys = collection.episodes?.map((episode) => episode.key) ?? [];
+        clearCoursePlayback(collection.key, videoKeys);
+        render();
+      }
+    } catch {
+      timerError = true;
+    } finally {
+      timerPending = false;
+      render();
+    }
+  }
+
   function createPanel() {
     const host = document.createElement('div');
     host.id = 'bilibili-watch-timer';
@@ -723,7 +863,18 @@
         .progress, .status { border-top: 1px solid #383838; margin-top: 9px; padding-top: 8px; }
         .progress-heading { flex-wrap: wrap; }
         .progress-row { margin-top: 4px; }
+        .actual-value { display: flex; align-items: center; gap: 6px; }
+        .clear-timer { width: auto; height: 24px; padding: 2px 7px; font: inherit; font-size: 11px; }
         .estimated-time { margin-top: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
+        .selection { border-top: 1px solid #383838; margin-top: 9px; padding-top: 8px; }
+        .range-toggle { width: auto; height: 30px; padding: 4px 10px; font: inherit; }
+        .range-picker { margin-top: 8px; }
+        .range-summary { margin-bottom: 6px; font-size: 12px; }
+        .episode-list { display: grid; gap: 4px; max-height: 200px; overflow-y: auto; }
+        .episode-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 4px; }
+        .episode-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+        .episode-row button { width: auto; height: 26px; padding: 3px 6px; font: inherit; font-size: 11px; }
+        .episode-row button[aria-pressed="true"] { border-color: #67df89; color: #67df89; }
         .fraction, .status, .storage { font-size: 12px; }
         progress { appearance: none; display: block; min-width: 0; flex: 1; height: 6px; border: 0;
           border-radius: 999px; overflow: hidden; background: #383838; }
@@ -739,7 +890,10 @@
           <summary aria-label="展开计时面板"><span class="collapsed-time">0:00</span></summary>
           <div class="body">
             <dl>
-              <div><dt>实际耗时</dt><dd class="actual">0:00</dd></div>
+              <div><dt>实际耗时</dt><dd class="actual-value">
+                <span class="actual">0:00</span>
+                <button class="clear-timer" type="button" aria-label="清空当前合集的实际耗时和原速累计">清空</button>
+              </dd></div>
               <div><dt>原速累计</dt><dd class="original">0:00</dd></div>
               <div><dt>单位耗时</dt><dd class="unit-time">—</dd></div>
             </dl>
@@ -754,6 +908,13 @@
               </div>
               <p class="estimated-time">预计：—</p>
             </div>
+            <div class="selection" hidden>
+              <button class="range-toggle" type="button" aria-expanded="false">选集</button>
+              <div class="range-picker" hidden>
+                <p class="range-summary"></p>
+                <div class="episode-list"></div>
+              </div>
+            </div>
             <p class="status" hidden></p>
             <p class="storage" hidden></p>
           </div>
@@ -764,7 +925,34 @@
     const button = shadow.querySelector('.timer');
     const details = shadow.querySelector('details');
     const summary = details.querySelector('summary');
+    const rangeToggle = shadow.querySelector('.range-toggle');
+    const rangePicker = shadow.querySelector('.range-picker');
+    const episodeList = shadow.querySelector('.episode-list');
+    const clearTimerButton = shadow.querySelector('.clear-timer');
     button.addEventListener('click', onTimerClick);
+    clearTimerButton.addEventListener('click', onClearTimerClick);
+    rangeToggle.addEventListener('click', () => {
+      rangePicker.hidden = !rangePicker.hidden;
+      rangeToggle.setAttribute('aria-expanded', String(!rangePicker.hidden));
+      if (!rangePicker.hidden) renderSelection();
+    });
+    episodeList.addEventListener('click', (event) => {
+      if (!(event.target instanceof Element)) return;
+      const target = event.target.closest('button[data-endpoint]');
+      if (!target || !collection?.episodes) return;
+
+      const index = Number(target.dataset.index);
+      if (!Number.isInteger(index) || !collection.episodes[index]) return;
+      let { startIndex, endIndex } = collection;
+      if (target.dataset.endpoint === 'start') {
+        startIndex = index;
+        if (startIndex > endIndex) endIndex = startIndex;
+      } else {
+        endIndex = index;
+        if (endIndex < startIndex) startIndex = endIndex;
+      }
+      saveCourseRange(startIndex, endIndex);
+    });
     details.addEventListener('toggle', () => {
       summary.setAttribute('aria-label', details.open ? '收起计时面板' : '展开计时面板');
       if (details.open) render();
@@ -774,6 +962,7 @@
     return {
       host,
       button,
+      clearTimerButton,
       details,
       collapsedTime: summary.querySelector('.collapsed-time'),
       actual: shadow.querySelector('.actual'),
@@ -781,6 +970,11 @@
       unitTime: shadow.querySelector('.unit-time'),
       estimatedTime: shadow.querySelector('.estimated-time'),
       section: shadow.querySelector('.progress'),
+      selection: shadow.querySelector('.selection'),
+      rangeToggle,
+      rangePicker,
+      rangeSummary: shadow.querySelector('.range-summary'),
+      episodeList,
       fraction: shadow.querySelector('.fraction'),
       progress: shadow.querySelector('progress'),
       percent: shadow.querySelector('.percent'),
@@ -807,11 +1001,66 @@
 
     panel.button.dataset.running = String(running);
     panel.button.disabled = !timerReady || timerPending || !collection;
+    panel.clearTimerButton.disabled = !timerReady || timerPending || !collection;
     panel.button.setAttribute('aria-label', running ? '暂停计时' : '开始计时');
     if (panel.collapsedTime.textContent !== duration) {
       panel.collapsedTime.textContent = duration;
       panel.actual.textContent = duration;
     }
+  }
+
+  function renderSelection() {
+    if (!panel) return;
+
+    const episodes = collection?.episodes ?? [];
+    const hasSelection = episodes.length > 1;
+    panel.selection.hidden = !hasSelection;
+    if (!hasSelection) {
+      panel.rangePicker.hidden = true;
+      panel.rangeToggle.setAttribute('aria-expanded', 'false');
+      renderedSelectionSignature = '';
+      return;
+    }
+
+    const startIndex = collection.startIndex ?? 0;
+    const endIndex = collection.endIndex ?? episodes.length - 1;
+    panel.rangeSummary.textContent = `全集范围：${episodes[startIndex].title} — ${episodes[endIndex].title}`;
+    if (panel.rangePicker.hidden) return;
+
+    const signature = `${collection.key}:${startIndex}:${endIndex}:${episodes.length}`;
+    if (signature === renderedSelectionSignature) return;
+
+    const scrollTop = panel.episodeList.scrollTop;
+    const fragment = document.createDocumentFragment();
+    for (let index = 0; index < episodes.length; index += 1) {
+      const episode = episodes[index];
+      const row = document.createElement('div');
+      row.className = 'episode-row';
+
+      const title = document.createElement('span');
+      title.className = 'episode-title';
+      title.textContent = `${index + 1}. ${episode.title}`;
+
+      const startButton = document.createElement('button');
+      startButton.type = 'button';
+      startButton.dataset.endpoint = 'start';
+      startButton.dataset.index = String(index);
+      startButton.textContent = index === startIndex ? '开始集' : '设为开始';
+      startButton.setAttribute('aria-pressed', String(index === startIndex));
+
+      const endButton = document.createElement('button');
+      endButton.type = 'button';
+      endButton.dataset.endpoint = 'end';
+      endButton.dataset.index = String(index);
+      endButton.textContent = index === endIndex ? '结束集' : '设为结束';
+      endButton.setAttribute('aria-pressed', String(index === endIndex));
+
+      row.append(title, startButton, endButton);
+      fragment.append(row);
+    }
+    panel.episodeList.replaceChildren(fragment);
+    panel.episodeList.scrollTop = scrollTop;
+    renderedSelectionSignature = signature;
   }
 
   function renderProgress(unitTime) {
@@ -827,7 +1076,15 @@
     const currentPosition = Number.isFinite(currentTime)
       ? Math.max(0, Math.min(currentTime, partDuration))
       : 0;
-    const position = (part?.offset ?? 0) + currentPosition;
+    let position = currentPosition;
+    if (collection.episodes?.length > 1) {
+      const episodeIndex = collection.episodes.findIndex((episode) => episode.key === key);
+      if (episodeIndex < collection.startIndex) position = 0;
+      else if (episodeIndex > collection.endIndex) position = duration;
+      else position = part.offset + currentPosition;
+    } else if (part) {
+      position = part.offset + currentPosition;
+    }
     const fraction = position / duration;
     panel.fraction.textContent = `${formatDuration(position)} / ${formatDuration(duration)}`;
     panel.percent.textContent = `${(fraction * 100).toFixed(1)}%`;
@@ -874,6 +1131,7 @@
     panel.status.hidden = !collectionStatus;
     panel.status.textContent = collectionStatus;
     renderProgress(unitTime);
+    renderSelection();
   }
 
   void connectStorage();
