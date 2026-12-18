@@ -5,12 +5,14 @@
   const sessionKey = sessionPrefix + crypto.randomUUID();
   const session = { courses: {} };
   const timersKey = 'course-timers';
+  const dailyActualKey = 'course-daily-actual';
   const courseRangePrefix = 'course-range:';
   const courseResetPrefix = 'course-reset:';
   const initialTimer = { elapsedMs: 0, startedAt: null };
   const savedSessions = new Map();
   const courseRanges = new Map();
   const watchedVideos = new Map();
+  const todayWatchedVideos = new Map();
   const pendingRanges = new Map();
   const requests = new Map();
   const playerEvents = [
@@ -39,7 +41,19 @@
   let collection;
   let collectionStatus = '';
   let originalSeconds = 0;
+  let todayOriginalSeconds = 0;
+  let todayCoverageDate = '';
   let latestPosition;
+  let statsPeriod = 'all';
+  let chartMode = false;
+  let dailyActualDays = {};
+  let dailyActualCourseKey = '';
+  let dailyActualRequestedCourse = '';
+  let dailyActualRequestedAt = 0;
+  let dailyActualRequestedDate = '';
+  let dailyActualLoading = false;
+  let dailyActualRevision = 0;
+  let dailyActualRequestVersion = 0;
   let timers = {};
   let timerReady = false;
   let timerPending = false;
@@ -49,6 +63,21 @@
   let readError = false;
   let writeError = false;
   let panel;
+
+  function beijingDateKey(timestamp = Date.now()) {
+    const date = new Date(timestamp + 8 * 60 * 60 * 1000);
+    const month = String(date.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(date.getUTCDate()).padStart(2, '0');
+    return `${date.getUTCFullYear()}-${month}-${day}`;
+  }
+
+  function nextBeijingDay(timestamp) {
+    const date = new Date(timestamp + 8 * 60 * 60 * 1000);
+    return (
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1) -
+    8 * 60 * 60 * 1000
+  );
+  }
 
   function positiveInteger(value) {
     const number = Number(value);
@@ -332,8 +361,10 @@
       applyCourseRange();
       rebuildWatchCoverage();
       renderSelection();
-      for (const [key, ranges] of pendingRanges) {
-        for (const [start, end] of ranges) recordPlayback(key, start, end);
+      for (const [key, byDate] of pendingRanges) {
+        for (const [date, ranges] of byDate) {
+          for (const [start, end] of ranges) recordPlayback(key, start, end, date);
+        }
       }
       pendingRanges.clear();
       if (player && !player.paused) recordPosition();
@@ -455,23 +486,62 @@
     return added > 0;
   }
 
-  function recordPlayback(key, start, end) {
+  function addTodayWatchedRange(key, start, end) {
+    let ranges = todayWatchedVideos.get(key);
+    if (!ranges) {
+      ranges = [];
+      todayWatchedVideos.set(key, ranges);
+    }
+    todayOriginalSeconds += mergeWatchRange(ranges, start, end);
+  }
+
+  function recordPlayback(key, start, end, dateKey = beijingDateKey()) {
     // 首次打开视频时，等合集归属查到后再保存已经播放的区间。
     if (!collection) {
-      let ranges = pendingRanges.get(key);
+      let byDate = pendingRanges.get(key);
+      if (!byDate) {
+        byDate = new Map();
+        pendingRanges.set(key, byDate);
+      }
+      let ranges = byDate.get(dateKey);
       if (!ranges) {
         ranges = [];
-        pendingRanges.set(key, ranges);
+        byDate.set(dateKey, ranges);
       }
       mergeWatchRange(ranges, start, end);
       return;
     }
 
-    if (addWatchedRange(key, start, end)) {
-      const { videos } = getCourseRecord();
-      const ranges = (videos[key] ??= []);
-      mergeWatchRange(ranges, start, end);
-      dirty = true;
+    if (todayCoverageDate !== beijingDateKey()) rebuildWatchCoverage();
+    const added = addWatchedRange(key, start, end);
+    const courseRecord = getCourseRecord();
+    const videos = (courseRecord.videos ??= {});
+    const ranges = (videos[key] ??= []);
+    mergeWatchRange(ranges, start, end);
+
+    const dailyVideos = (courseRecord.dailyVideos ??= {});
+    const dailyRanges = (dailyVideos[dateKey] ??= {});
+    const rangesForDate = (dailyRanges[key] ??= []);
+    const dailyAdded = mergeWatchRange(rangesForDate, start, end);
+    if (dateKey === todayCoverageDate) addTodayWatchedRange(key, start, end);
+    if (added > 0 || dailyAdded > 0) dirty = true;
+  }
+
+  function recordPlaybackAcrossDays(key, start, end, startedAt, endedAt) {
+    if (!Number.isFinite(startedAt) || !Number.isFinite(endedAt) || endedAt <= startedAt) {
+      recordPlayback(key, start, end);
+      return;
+    }
+
+    let cursor = startedAt;
+    let mediaStart = start;
+    while (cursor < endedAt) {
+      const segmentEnd = Math.min(endedAt, nextBeijingDay(cursor));
+      const ratio = (segmentEnd - startedAt) / (endedAt - startedAt);
+      const mediaEnd = segmentEnd === endedAt ? end : start + (end - start) * ratio;
+      recordPlayback(key, mediaStart, mediaEnd, beijingDateKey(cursor));
+      cursor = segmentEnd;
+      mediaStart = mediaEnd;
     }
   }
 
@@ -581,7 +651,8 @@
     const now = performance.now();
     const last = sample;
     const paused = player.paused || player.ended;
-    sample = ending || paused ? null : { position, now, rate };
+    const wallTime = Date.now();
+    sample = ending || paused ? null : { position, now, rate, wallTime };
 
     if (!last) return;
     const original = position - last.position;
@@ -590,7 +661,7 @@
     // 播放采样只记录自然推进的区间，进度条跳转在定位完成后处理。
     if (original <= 0 || elapsed <= 0 || original > elapsed * last.rate + 0.2) return;
 
-    recordPlayback(playbackKey, last.position, position);
+    recordPlaybackAcrossDays(playbackKey, last.position, position, last.wallTime, wallTime);
   }
 
   function onPlayerEvent(event) {
@@ -661,13 +732,28 @@
   }
 
   function clearCoursePlayback(courseKey, videoKeys) {
+    if (collection?.key === courseKey) {
+      dailyActualRequestVersion += 1;
+      dailyActualDays = {};
+      dailyActualCourseKey = '';
+      dailyActualRequestedCourse = '';
+      dailyActualRequestedAt = 0;
+      dailyActualRequestedDate = '';
+      dailyActualRevision += 1;
+    }
     const currentCourse = session.courses[courseKey];
-    if (currentCourse) delete currentCourse.videos;
+    if (currentCourse) {
+      delete currentCourse.videos;
+      delete currentCourse.dailyVideos;
+    }
 
     const keys = new Set(videoKeys);
     for (const record of savedSessions.values()) {
       const courseData = record.courses?.[courseKey];
-      if (courseData) delete courseData.videos;
+      if (courseData) {
+        delete courseData.videos;
+        delete courseData.dailyVideos;
+      }
       if (record.videos) {
         for (const videoKey of keys) delete record.videos[videoKey];
       }
@@ -677,7 +763,10 @@
 
   function rebuildWatchCoverage() {
     watchedVideos.clear();
+    todayWatchedVideos.clear();
     originalSeconds = 0;
+    todayOriginalSeconds = 0;
+    todayCoverageDate = beijingDateKey();
     latestPosition = undefined;
     if (!collection) return;
 
@@ -687,6 +776,20 @@
       if (position && (!latestPosition || position.updatedAt >= latestPosition.updatedAt)) {
         latestPosition = position;
       }
+      const todayRanges = courseRecord?.dailyVideos?.[todayCoverageDate];
+      if (todayRanges) {
+        for (const [key, ranges] of Object.entries(todayRanges)) {
+          if (!Array.isArray(ranges)) continue;
+          for (const range of ranges) {
+            if (!Array.isArray(range)) continue;
+            const [start, end] = range;
+            if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > start) {
+              addTodayWatchedRange(key, start, end);
+            }
+          }
+        }
+      }
+
       const videos = courseRecord?.videos ?? record.videos;
       if (!videos) continue;
 
@@ -717,6 +820,9 @@
         if (key === timersKey) {
           changedDuringLoad?.add(key);
           timers = newValue ?? {};
+          dailyActualRequestedAt = 0;
+        } else if (key === dailyActualKey) {
+          dailyActualRequestedAt = 0;
         } else if (key.startsWith(courseResetPrefix)) {
           changedDuringLoad?.add(sessionKey);
           const courseKey = decodeURIComponent(key.slice(courseResetPrefix.length));
@@ -802,6 +908,157 @@
     const minutes = Math.floor(seconds / 60);
     const hours = String(Math.floor(minutes / 60)).padStart(2, '0');
     return `${hours}:${String(minutes % 60).padStart(2, '0')}`;
+  }
+
+  function refreshDailyActual() {
+    if (!collection || dailyActualLoading) return;
+
+    const now = Date.now();
+    const courseKey = collection.key;
+    const today = beijingDateKey(now);
+    if (
+      dailyActualRequestedCourse === courseKey &&
+      dailyActualRequestedDate === today &&
+      now - dailyActualRequestedAt < 10000
+    ) {
+      return;
+    }
+
+    dailyActualLoading = true;
+    dailyActualRequestedCourse = courseKey;
+    dailyActualRequestedAt = now;
+    dailyActualRequestedDate = today;
+    const requestVersion = dailyActualRequestVersion;
+    chrome.runtime
+      .sendMessage({ type: 'get-course-daily-actual', course: courseKey })
+      .then((result) => {
+        if (
+          !result?.ok ||
+          collection?.key !== courseKey ||
+          requestVersion !== dailyActualRequestVersion
+        ) {
+          return;
+        }
+        dailyActualDays = result.days ?? {};
+        dailyActualCourseKey = courseKey;
+        dailyActualRevision += 1;
+      })
+      .catch(() => {})
+      .finally(() => {
+        dailyActualLoading = false;
+        render();
+      });
+  }
+
+  function dateNumber(dateKey) {
+    const match = dateKey.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!match) return NaN;
+    return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])) / 86400000;
+  }
+
+  function dateKeyAtOffset(dateKey, offset) {
+    const day = dateNumber(dateKey);
+    if (!Number.isFinite(day)) return dateKey;
+    const date = new Date((day + offset) * 86400000);
+    return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(
+      date.getUTCDate(),
+    ).padStart(2, '0')}`;
+  }
+
+  function appendChartElement(svg, name, attributes, text) {
+    const element = document.createElementNS('http://www.w3.org/2000/svg', name);
+    for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, String(value));
+    if (text !== undefined) element.textContent = text;
+    svg.append(element);
+  }
+
+  function renderDailyChart() {
+    const courseDays = dailyActualCourseKey === collection?.key ? dailyActualDays : {};
+    const today = beijingDateKey();
+    const recordedDates = Object.keys(courseDays)
+      .filter(
+        (date) =>
+          Number.isFinite(dateNumber(date)) &&
+          date <= today &&
+          Number.isFinite(courseDays[date]) &&
+          courseDays[date] > 0,
+      )
+      .sort();
+    const signature = `${collection?.key}:${today}:${dailyActualRevision}`;
+    if (panel.chartSignature === signature) return;
+    panel.chartSignature = signature;
+
+    if (!recordedDates.length) {
+      panel.chartEmpty.hidden = false;
+      panel.chartScroll.hidden = true;
+      panel.dailyChart.replaceChildren();
+      return;
+    }
+
+    panel.chartEmpty.hidden = true;
+    panel.chartScroll.hidden = false;
+    const firstDay = recordedDates[0];
+    const dayCount = Math.max(1, Math.floor(dateNumber(today) - dateNumber(firstDay)) + 1);
+    const dailyValues = Array.from({ length: dayCount }, (_, index) => {
+      const date = dateKeyAtOffset(firstDay, index);
+      return { date, value: courseDays[date] ?? 0 };
+    });
+    const maxValue = dailyValues.reduce(
+      (maximum, { value }) => Math.max(maximum, value),
+      60000,
+    );
+    const chartWidth = Math.max(280, 44 * (dayCount - 1) + 54);
+    const chartHeight = 160;
+    const left = 42;
+    const right = 10;
+    const top = 12;
+    const bottom = 28;
+    const plotHeight = chartHeight - top - bottom;
+    const plotWidth = chartWidth - left - right;
+    const xAt = (index) =>
+      left + (dayCount === 1 ? plotWidth / 2 : (index / (dayCount - 1)) * plotWidth);
+    const yAt = (value) => top + plotHeight - (value / maxValue) * plotHeight;
+    const svg = panel.dailyChart;
+    svg.setAttribute('viewBox', `0 0 ${chartWidth} ${chartHeight}`);
+    svg.setAttribute('width', String(chartWidth));
+    svg.setAttribute('height', String(chartHeight));
+    svg.setAttribute('aria-label', `每日实际耗时折线图，共 ${dayCount} 天`);
+    svg.style.width = `${chartWidth}px`;
+    svg.replaceChildren();
+
+    for (const fraction of [0, 0.5, 1]) {
+      const y = top + plotHeight * (1 - fraction);
+      appendChartElement(svg, 'line', {
+        x1: left,
+        x2: chartWidth - right,
+        y1: y,
+        y2: y,
+        class: 'chart-grid',
+      });
+      appendChartElement(
+        svg,
+        'text',
+        { x: left - 5, y: y + 3, 'text-anchor': 'end', class: 'chart-label' },
+        formatDuration((maxValue * fraction) / 1000),
+      );
+    }
+
+    const points = dailyValues.map(({ value }, index) => `${xAt(index)},${yAt(value)}`).join(' ');
+    appendChartElement(svg, 'polyline', { points, class: 'chart-line' });
+    dailyValues.forEach(({ value }, index) => {
+      appendChartElement(svg, 'circle', { cx: xAt(index), cy: yAt(value), r: 2.5, class: 'chart-point' });
+    });
+
+    const labelStep = Math.max(1, Math.ceil((dayCount - 1) / 5));
+    dailyValues.forEach(({ date }, index) => {
+      if (index % labelStep !== 0 && index !== dayCount - 1) return;
+      appendChartElement(
+        svg,
+        'text',
+        { x: xAt(index), y: chartHeight - 7, 'text-anchor': 'middle', class: 'chart-label' },
+        date.slice(5),
+      );
+    });
   }
 
   async function onTimerClick() {
@@ -893,8 +1150,19 @@
         .clear-row { display: flex; justify-content: flex-end; margin-top: 8px; }
         .clear-timer { width: auto; height: 24px; padding: 2px 7px; font: inherit; font-size: 11px; }
         .estimated-time { margin-top: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
-        .selection { border-top: 1px solid #383838; margin-top: 9px; padding-top: 8px; }
-        .range-toggle { width: auto; height: 30px; padding: 4px 10px; font: inherit; }
+        .panel-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+        .panel-actions button { width: auto; height: 30px; padding: 4px 9px; font: inherit; font-size: 12px;
+          box-shadow: none; }
+        .panel-actions button[aria-pressed="true"] { border-color: #67df89; color: #67df89; }
+        .chart-view, .selection { border-top: 1px solid #383838; margin-top: 9px; padding-top: 8px; }
+        .chart-heading { margin-bottom: 5px; font-weight: 600; }
+        .chart-note, .chart-empty { color: #aaa; font-size: 11px; }
+        .chart-scroll { max-width: 100%; overflow-x: auto; }
+        .daily-chart { display: block; height: 160px; max-width: none; }
+        .chart-grid { stroke: #383838; stroke-width: 1; }
+        .chart-line { fill: none; stroke: #67df89; stroke-width: 2; }
+        .chart-point { fill: #fff; }
+        .chart-label { fill: #aaa; font: 10px system-ui, sans-serif; }
         .range-picker { margin-top: 8px; }
         .range-summary { margin-bottom: 6px; font-size: 12px; }
         .episode-list { display: grid; gap: 4px; max-height: 200px; overflow-y: auto; }
@@ -916,27 +1184,41 @@
         <details>
           <summary aria-label="展开计时面板"><span class="collapsed-time">0:00</span></summary>
           <div class="body">
-            <dl>
-              <div><dt>实际耗时</dt><dd class="actual-value"><span class="actual">0:00</span></dd></div>
-              <div><dt>原速累计</dt><dd class="original">0:00</dd></div>
-              <div><dt>单位耗时</dt><dd class="unit-time">—</dd></div>
-            </dl>
-            <div class="clear-row">
-              <button class="clear-timer" type="button" aria-label="清空当前合集的实际耗时和原速累计">清空</button>
+            <div class="data-view">
+              <dl>
+                <div><dt>实际耗时</dt><dd class="actual-value"><span class="actual">0:00</span></dd></div>
+                <div><dt>原速累计</dt><dd class="original">0:00</dd></div>
+                <div><dt>单位耗时</dt><dd class="unit-time">—</dd></div>
+              </dl>
+              <div class="clear-row">
+                <button class="clear-timer" type="button" aria-label="清空当前合集的实际耗时和原速累计">清空</button>
+              </div>
+              <div class="progress" hidden>
+                <div class="progress-heading">
+                  <strong>当前进度</strong>
+                  <span class="fraction"></span>
+                </div>
+                <div class="progress-row">
+                  <progress max="1" aria-label="当前进度"></progress>
+                  <span class="percent"></span>
+                </div>
+                <p class="estimated-time">预计：—</p>
+              </div>
             </div>
-            <div class="progress" hidden>
-              <div class="progress-heading">
-                <strong>当前进度</strong>
-                <span class="fraction"></span>
+            <div class="chart-view" hidden>
+              <p class="chart-heading">每日实际耗时</p>
+              <p class="chart-empty" hidden>暂无每日记录。</p>
+              <div class="chart-scroll" hidden>
+                <svg class="daily-chart" role="img" aria-label="本合集每日实际耗时折线图"></svg>
               </div>
-              <div class="progress-row">
-                <progress max="1" aria-label="当前进度"></progress>
-                <span class="percent"></span>
-              </div>
-              <p class="estimated-time">预计：—</p>
+              <p class="chart-note">每日记录从启用此功能后开始；此前的累计数据无法拆分到每天。</p>
+            </div>
+            <div class="panel-actions">
+              <button class="range-toggle" type="button" aria-expanded="false">选集</button>
+              <button class="period-toggle" type="button" aria-pressed="false">今日</button>
+              <button class="chart-toggle" type="button" aria-pressed="false">图表</button>
             </div>
             <div class="selection" hidden>
-              <button class="range-toggle" type="button" aria-expanded="false">选集</button>
               <div class="range-picker" hidden>
                 <p class="range-summary"></p>
                 <div class="episode-list"></div>
@@ -954,12 +1236,23 @@
     const summary = details.querySelector('summary');
     const rangeToggle = shadow.querySelector('.range-toggle');
     const rangePicker = shadow.querySelector('.range-picker');
+    const periodToggle = shadow.querySelector('.period-toggle');
+    const chartToggle = shadow.querySelector('.chart-toggle');
     const episodeList = shadow.querySelector('.episode-list');
     const clearTimerButton = shadow.querySelector('.clear-timer');
     button.addEventListener('click', onTimerClick);
     clearTimerButton.addEventListener('click', onClearTimerClick);
+    periodToggle.addEventListener('click', () => {
+      statsPeriod = statsPeriod === 'today' ? 'all' : 'today';
+      render();
+    });
+    chartToggle.addEventListener('click', () => {
+      chartMode = !chartMode;
+      render();
+    });
     rangeToggle.addEventListener('click', () => {
       rangePicker.hidden = !rangePicker.hidden;
+      panel.selection.hidden = rangePicker.hidden;
       rangeToggle.setAttribute('aria-expanded', String(!rangePicker.hidden));
       if (!rangePicker.hidden) renderSelection();
     });
@@ -997,8 +1290,16 @@
       unitTime: shadow.querySelector('.unit-time'),
       estimatedTime: shadow.querySelector('.estimated-time'),
       section: shadow.querySelector('.progress'),
+      dataView: shadow.querySelector('.data-view'),
+      chartView: shadow.querySelector('.chart-view'),
+      chartEmpty: shadow.querySelector('.chart-empty'),
+      chartScroll: shadow.querySelector('.chart-scroll'),
+      dailyChart: shadow.querySelector('.daily-chart'),
+      chartSignature: '',
       selection: shadow.querySelector('.selection'),
       rangeToggle,
+      periodToggle,
+      chartToggle,
       rangePicker,
       rangeSummary: shadow.querySelector('.range-summary'),
       episodeList,
@@ -1041,9 +1342,10 @@
 
     const episodes = collection?.episodes ?? [];
     const hasSelection = episodes.length > 1;
-    panel.selection.hidden = !hasSelection;
+    panel.rangeToggle.hidden = !hasSelection;
     if (!hasSelection) {
       panel.rangePicker.hidden = true;
+      panel.selection.hidden = true;
       panel.rangeToggle.setAttribute('aria-expanded', 'false');
       renderedSelectionSignature = '';
       return;
@@ -1052,6 +1354,7 @@
     const startIndex = collection.startIndex ?? 0;
     const endIndex = collection.endIndex ?? episodes.length - 1;
     panel.rangeSummary.textContent = `全集范围：${episodes[startIndex].title} — ${episodes[endIndex].title}`;
+    panel.selection.hidden = panel.rangePicker.hidden;
     if (panel.rangePicker.hidden) return;
 
     const signature = `${collection.key}:${startIndex}:${endIndex}:${episodes.length}`;
@@ -1127,13 +1430,33 @@
     panel.host.hidden = !route;
     if (!route) return;
 
+    if (todayCoverageDate !== beijingDateKey()) rebuildWatchCoverage();
     const actual = getActualSeconds();
     renderTimer(actual);
     if (!panel.details.open) return;
 
-    panel.original.textContent = formatDuration(originalSeconds);
+    refreshDailyActual();
+    const today = beijingDateKey();
+    const todayActual =
+      dailyActualCourseKey === collection?.key ? (dailyActualDays[today] ?? 0) / 1000 : 0;
+    const displayedActual = statsPeriod === 'today' ? todayActual : actual;
+    const displayedOriginal = statsPeriod === 'today' ? todayOriginalSeconds : originalSeconds;
+    panel.actual.textContent = formatDuration(displayedActual);
+    panel.original.textContent = formatDuration(displayedOriginal);
+    panel.periodToggle.setAttribute('aria-pressed', String(statsPeriod === 'today'));
+    panel.periodToggle.textContent = statsPeriod === 'today' ? '全部' : '今日';
+    panel.periodToggle.hidden = chartMode;
+    panel.periodToggle.disabled = !collection;
+    panel.chartToggle.setAttribute('aria-pressed', String(chartMode));
+    panel.chartToggle.textContent = chartMode ? '返回数据' : '图表';
+    panel.chartToggle.disabled = !collection;
+    panel.dataView.hidden = chartMode;
+    panel.chartView.hidden = !chartMode;
 
-    const unitTime = actual > 0 && originalSeconds > 0 ? actual / originalSeconds : null;
+    const unitTime =
+      displayedActual > 0 && displayedOriginal > 0
+        ? displayedActual / displayedOriginal
+        : null;
     let unitTimeLabel = '—';
     if (unitTime !== null) {
       const ratio = unitTime < 0.01 ? '<0.01' : unitTime.toFixed(2);
@@ -1154,6 +1477,7 @@
     panel.status.textContent = collectionStatus;
     renderProgress(unitTime);
     renderSelection();
+    if (chartMode) renderDailyChart();
   }
 
   void connectStorage();
